@@ -54,6 +54,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from encoder.device import device_name
+
 logger = logging.getLogger(__name__)
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -98,14 +100,16 @@ class NoisyLinear(nn.Module):
         self.bias_sigma.data.fill_(self.sigma0 / math.sqrt(self.out_features))
 
     @staticmethod
-    def _scale_noise(size: int) -> torch.Tensor:
-        x = torch.randn(size)
+    def _scale_noise(size: int, device=None) -> torch.Tensor:
+        x = torch.randn(size, device=device)
         return x.sign() * x.abs().sqrt()
 
     def sample_noise(self):
-        """Resamples the noise — call before every forward in training."""
-        p = self._scale_noise(self.in_features)
-        q = self._scale_noise(self.out_features)
+        """Resamples the noise — call before every forward in training. Drawn on the
+        layer's device (no CPU -> GPU copy at every step)."""
+        dev = self.weight_mu.device
+        p = self._scale_noise(self.in_features, dev)
+        q = self._scale_noise(self.out_features, dev)
         self.weight_epsilon.copy_(q.outer(p))
         self.bias_epsilon.copy_(q)
 
@@ -578,7 +582,7 @@ class RainbowAgent:
     ):
         self.state_dim = state_dim
         self.cfg = cfg
-        self.device = device
+        self.device = device = device_name(device)
         self.n_actions = int(cfg.get("n_actions", _N_ACTIONS))
         self.gru_hidden = 0  # dummy, for the PPO pipeline (RolloutBuffer)
 

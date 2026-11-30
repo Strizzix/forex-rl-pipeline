@@ -39,6 +39,7 @@ import torch.nn.functional as F
 
 from encoder.components import StrategyOutcomeHead
 from encoder.dataset import DATA_TZ, _load_all_scalers_file
+from encoder.device import device_name
 
 from .config import DATA_ROOT, DEFAULT_CFG, MODELS_ROOT
 from .env import (
@@ -62,7 +63,7 @@ DEFAULTS = {
     "hidden": 64,
     "embed_dim": 8,
     "max_horizon": 600,  # bars; the force close comes first (Mon entry -> Wed 21:30 ~ 200)
-    "device": "cuda" if torch.cuda.is_available() else "cpu",
+    "device": "auto",  # cuda if available, else cpu
     "seed": 42,
 }
 
@@ -235,7 +236,7 @@ def evaluate_head(head, z, hit, side, device) -> dict:
 
 def fit_strategy_head(z_tr, hit_tr, side_tr, z_va, hit_va, side_va, emb_dim, params):
     """Trains a StrategyOutcomeHead with early stopping on the validation loss."""
-    device = params["device"]
+    device = device_name(params.get("device"))
     torch.manual_seed(params["seed"])
     head = StrategyOutcomeHead(emb_dim, hidden=params["hidden"], embed_dim=params["embed_dim"])
     head.to(device)
@@ -289,7 +290,7 @@ def build_agent_checkpoint(
     ckpt_path: str, asset_paths: dict[str, str], out_path: str, env_cfg: dict, params: dict
 ) -> dict:
     """Fits the head for one encoder checkpoint and saves the agent copy. Returns its metrics."""
-    device = params["device"]
+    device = device_name(params.get("device"))
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     extra = ckpt.get("extra") or {}
     if not all(k in extra for k in ("train_start", "train_end", "val_start", "val_end")):
@@ -395,6 +396,7 @@ def main(argv=None):
     ap.add_argument("--only", nargs="*", help="run folders to do (e.g. Bootstrap WF3_2024H2)")
     ap.add_argument("--force", action="store_true", help="redo the checkpoints already done")
     ap.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE", help="see DEFAULTS")
+    ap.add_argument("--device", help="auto (default: cuda if available), cuda, cuda:N or cpu")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
@@ -402,6 +404,8 @@ def main(argv=None):
     for kv in args.set:
         k, v = kv.split("=", 1)
         params[k] = type(DEFAULTS[k])(v) if k in DEFAULTS and DEFAULTS[k] is not None else v
+    if args.device:
+        params["device"] = args.device
     env_cfg = DEFAULT_CFG["env_cfg"]
     done = {}
     for cls in args.classes:

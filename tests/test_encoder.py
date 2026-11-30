@@ -141,9 +141,11 @@ def test_build_config_paths(tmp_path):
     assert DEFAULT_CONFIG["augment"]["jitter"] == 0.02
 
 
-@pytest.mark.parametrize("struct", [False, True])
-def test_trainer_smoke(data_root, tmp_path, struct):
-    """One tiny bootstrap epoch through the CLI: checkpoints written and reloadable."""
+@pytest.mark.parametrize("struct, mixed", [(False, False), (True, True)])
+def test_trainer_smoke(data_root, tmp_path, struct, mixed):
+    """One tiny bootstrap epoch through the CLI: checkpoints written and reloadable.
+    ``mixed`` runs the forward / losses under autocast (bfloat16 on the CPU), the same
+    code path as FP16 AMP on a GPU."""
     from encoder.trainer import main, resume_checkpoint
 
     out = tmp_path / "run"
@@ -154,7 +156,7 @@ def test_trainer_smoke(data_root, tmp_path, struct):
         "bootstrap_epochs": 1,
         "num_workers": 0,
         "aug_workers": 0,
-        "use_amp": False,
+        "use_amp": mixed,  # FP16 on a GPU; on the CPU amp_cpu_bf16 below
         "use_global_seed": True,
         "val_max_batches": 3,
         "bootstrap_train_start": "2021-12-08",
@@ -172,8 +174,9 @@ def test_trainer_smoke(data_root, tmp_path, struct):
         "drift_max_batches": 2,
         "drift_max_points": 64,
         "augment": {"use_gpu_augment": False},
-        "trainer": {"device": "cpu"},
+        "trainer": {"device": "auto"},
         "use_structural_features": struct,
+        "amp_cpu_bf16": mixed,
     }
     args = ["--class", "Majors", "--mode", "bootstrap", "--root", str(data_root)]
     args += ["--results-dir", str(out), "--set"] + [f"{k}={json.dumps(v)}" for k, v in sets.items()]

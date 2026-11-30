@@ -54,7 +54,7 @@ from encoder.dataset import (  # noqa: E402
 HIDDEN = 32  # gru_hidden of the test encoder
 STATE_DIM = HIDDEN + 72  # embedding + head / market / position / SOH features (200 with 128)
 TINY = {
-    "device": "cpu",
+    "device": "auto",
     "keepalive": False,
     "wf_mode": "manual",
     "wf_splits": [
@@ -65,8 +65,8 @@ TINY = {
             "encoder_wf_key": 0,
         }
     ],
-    "env_cfg": {"device": "cpu", "hold_reward_warmup_steps": 50},
-    "runner_cfg": {"device": "cpu"},
+    "env_cfg": {"device": "auto", "hold_reward_warmup_steps": 50},
+    "runner_cfg": {"device": "auto"},
     "rainbow_cfg": {
         "warmup_steps": 64,
         "batch_size": 32,
@@ -138,7 +138,7 @@ def models_root(tmp_path_factory, data_root):
         "drift_max_batches": 2,
         "drift_max_points": 64,
         "augment": {"use_gpu_augment": False},
-        "trainer": {"device": "cpu"},
+        "trainer": {"device": "auto"},
         "use_structural_features": True,
     }
     args = ["--class", "Majors", "--mode", "bootstrap", "--root", str(data_root)]
@@ -612,3 +612,12 @@ def test_reward_clip_keeps_the_trade_economics():
     agent.store(s, 1, 1.8, s, True, tag="tp", env_id="A")
     agent.store(s, 3, -1.0, s, True, tag="sl", env_id="B")
     assert sorted(agent.buffer._rewards[:2].tolist()) == pytest.approx([-1.0, 1.8])
+
+
+def test_env_and_runner_accept_cuda_on_any_machine():
+    """'cuda' in a config runs on a CPU-only machine too (falls back with a warning)."""
+    idx = pd.date_range("2024-01-08 10:00", periods=12, freq="15min", tz="UTC")
+    env = _bare_env(idx, np.ones(12), device="cuda")
+    assert env.device == ("cuda" if torch.cuda.is_available() else "cpu")
+    env.step(1)
+    env.step(0)

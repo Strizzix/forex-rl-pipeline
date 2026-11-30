@@ -34,6 +34,7 @@ from dateutil.relativedelta import relativedelta
 from tqdm.auto import tqdm
 
 from encoder.dataset import _load_all_scalers_file
+from encoder.device import describe, device_name
 
 from .arbiter import MultiAssetRunner, TradeArbiter
 from .config import DATA_ROOT, DEFAULT_CFG, MODELS_ROOT, RUN_CONFIGS, build_cfg
@@ -411,7 +412,8 @@ def _make_agent(state_dim: int, cfg: dict[str, Any]) -> Any:
     """Creates a RainbowAgent with the parameters of cfg['rainbow_cfg']."""
     from .rainbow import RainbowAgent
 
-    device = cfg.get("device", "cpu")
+    device = device_name(cfg.get("device", "auto"))
+    logger.info("[DEVICE] agent: %s", describe(device))
     agent_cfg = cfg.get("rainbow_cfg", {})
     agent = RainbowAgent(state_dim, agent_cfg, device=device)
     logger.info("Created RainbowAgent: state_dim=%d device=%s", state_dim, device)
@@ -731,7 +733,8 @@ def run_walk_forward_for_asset_map(
     arbiter_cfg = cfg.get("arbiter_cfg", DEFAULT_CFG["arbiter_cfg"]).copy()
     results_all = {}
 
-    env_device = cfg.get("env_cfg", {}).get("device", "cpu")
+    env_device = device_name(cfg.get("env_cfg", {}).get("device", "auto"))
+    logger.info("[DEVICE] encoder / env: %s", describe(env_device))
 
     # encoder cache, no reload if the checkpoint doesn't change between WFs
     _encoder_cache: dict[str, tuple] = {}
@@ -987,7 +990,7 @@ def run_walk_forward_for_asset_map(
 
         # Runner config
         runner_cfg = cfg.get("runner_cfg", DEFAULT_CFG["runner_cfg"]).copy()
-        runner_cfg["device"] = cfg.get("device", DEFAULT_CFG["device"])
+        runner_cfg["device"] = device_name(cfg.get("device", DEFAULT_CFG["device"]))
         runner_cfg["initial_capital"] = float(
             cfg.get("initial_capital", DEFAULT_CFG["initial_capital"])
         )
@@ -1421,7 +1424,8 @@ def run_walk_forward_joint(
             s["name"] = f"WF{i+1}"
             s["encoder_wf_key"] = i + 1
 
-    env_device = cfg.get("env_cfg", {}).get("device", "cpu")
+    env_device = device_name(cfg.get("env_cfg", {}).get("device", "auto"))
+    logger.info("[DEVICE] encoder / env: %s", describe(env_device))
     _enc_cache: dict[str, tuple] = {}
 
     def _get_enc(ckpt_dict, wf_key):
@@ -1450,7 +1454,7 @@ def run_walk_forward_joint(
 
     arbiter_cfg = cfg.get("arbiter_cfg", DEFAULT_CFG["arbiter_cfg"]).copy()
     runner_cfg = cfg.get("runner_cfg", DEFAULT_CFG["runner_cfg"]).copy()
-    runner_cfg["device"] = cfg.get("device", DEFAULT_CFG["device"])
+    runner_cfg["device"] = device_name(cfg.get("device", DEFAULT_CFG["device"]))
     runner_cfg["initial_capital"] = float(
         cfg.get("initial_capital", DEFAULT_CFG["initial_capital"])
     )
@@ -1873,6 +1877,7 @@ def main(argv=None):
     p.add_argument("--eval-only", action="store_true", help="no training, evaluation only")
     p.add_argument("--config", help="JSON file with config overrides")
     p.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE")
+    p.add_argument("--device", help="auto (default: cuda if available), cuda, cuda:N or cpu")
     p.add_argument(
         "--init-majors", help="joint runs: Majors agent to start from (default: last Run1 WF)"
     )
@@ -1891,6 +1896,10 @@ def main(argv=None):
             p.error(f"--set expects KEY=VALUE, got {item!r}")
         overrides[key] = _parse_value(value)
     cfg = build_cfg(args.run, overrides, models_root=args.models_root)
+    if args.device:  # agent, env (encoder) and runner on the same device
+        cfg["device"] = args.device
+        cfg.setdefault("env_cfg", {})["device"] = args.device
+        cfg.setdefault("runner_cfg", {})["device"] = args.device
 
     if cfg.get("joint_mode"):
         cfg["joint_init_ckpt_M"] = (

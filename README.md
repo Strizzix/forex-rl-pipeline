@@ -286,6 +286,25 @@ EURGBP, EURNZD, NZDUSD (edit `config.ASSETS`).
 
 ## Usage
 
+### GPU or CPU
+
+The same code runs on an NVIDIA GPU (CUDA) and on the CPU. The device settings default to
+`"auto"`: CUDA when torch sees a GPU, the CPU otherwise. `"cuda"` on a machine without a GPU
+falls back to the CPU with a warning; checkpoints trained on one load on the other. Mixed
+precision (FP16) is used on the GPU only. The first log lines say which device is in use.
+
+```bash
+# CPU only
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+# NVIDIA GPU: the CUDA build matching your driver, e.g. CUDA 12.6
+pip install torch --index-url https://download.pytorch.org/whl/cu126
+python -c "import torch; print(torch.cuda.is_available())"   # True = the GPU will be used
+```
+
+To force one, every command takes `--device cpu` (or `cuda`, `cuda:1`), e.g.
+`python -m encoder.trainer ... --device cpu`. Running `pytest` on a GPU machine runs the tests
+on the GPU too.
+
 ```bash
 pip install -r requirements.txt
 
@@ -310,8 +329,6 @@ python -m data_management.scale --apply all_scalers.pkl --input new.parquet --ou
 ### Training the encoder
 
 ```bash
-# for a GPU, install the CUDA build of torch first (pytorch.org), then the requirements
-
 # bootstrap (train 2014-2022, val 2023 by default)
 python -m encoder.trainer --class Majors --mode bootstrap --root D:/Data --models-root D:/Models
 

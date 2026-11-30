@@ -31,6 +31,8 @@ import numpy as np
 import pandas as pd
 import torch
 
+from encoder.device import device_name
+
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
@@ -508,7 +510,7 @@ class MultiAssetRunner:
         self.arbiter = arbiter
         self.runner_cfg = runner_cfg
         self.mode = runner_cfg.get("mode", "train")
-        self.device = runner_cfg.get("device", "cpu")
+        self.device = device_name(runner_cfg.get("device", "auto"))
 
         # Reward shaping
         self.arbiter_bonus = float(runner_cfg.get("arbiter_bonus", 0.10))

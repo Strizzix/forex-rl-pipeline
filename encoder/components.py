@@ -18,6 +18,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .device import resolve_device
+
 try:
     from torch.utils.checkpoint import checkpoint as _torch_ckpt
 
@@ -288,7 +290,10 @@ class TCNGRUEncoder(nn.Module):
         if self.layer_norm is not None:
             emb = self.layer_norm(emb)
         emb = self.dropout(emb)
-        return emb
+        # float32 out under autocast too: the heads run outside the autocast block, and
+        # without the LayerNorm (which autocast keeps in fp32 on CUDA) the GRU state would
+        # come out in fp16 / bf16 and clash with their fp32 weights
+        return emb.float()
 
 
 # ----------------------------
@@ -1565,12 +1570,12 @@ class CudaPrefetcher:
 
     def __init__(self, loader, device=None, non_blocking=True):
         self.loader = loader
-        self.device = device if device is not None else torch.device("cuda")
-        self.non_blocking = non_blocking
+        self.device = resolve_device(device)
+        self.non_blocking = non_blocking and self.device.type == "cuda"
         self.iter = iter(self.loader)
         # CUDA stream only on actual CUDA (not DirectML, not CPU)
-        _is_cuda = getattr(device, "type", str(device)) == "cuda" and torch.cuda.is_available()
-        self.stream = torch.cuda.Stream(device=device) if _is_cuda else None
+        _is_cuda = self.device.type == "cuda"
+        self.stream = torch.cuda.Stream(device=self.device) if _is_cuda else None
         self.next_batch = None
         self._preload()
 

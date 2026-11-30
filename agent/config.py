@@ -26,7 +26,7 @@ MODELS_ROOT = Path(os.environ.get("FX_MODELS_ROOT", "models"))
 # ============================================================
 DEFAULT_CFG: dict[str, Any] = {
     "seq_len": 128,
-    "device": "cuda",
+    "device": "auto",  # cuda if an NVIDIA GPU is available, else cpu
     "initial_capital": 100000.0,
     # ── Encoder heads ──────────────────────────────────────────────────────
     # use_vol_head=True: vol_pred_15m + vol_pred_1h are in the state vector
@@ -125,7 +125,7 @@ DEFAULT_CFG: dict[str, Any] = {
         "daily_dd_limit": 0.08,
         "spread_col": "spread_mean_15min_raw",
         "tz_local": "Europe/Rome",
-        "device": "cuda",
+        "device": "auto",  # cuda if an NVIDIA GPU is available, else cpu
         "slippage_noise": 0.1,
         "hold_reward_warmup_steps": 5000,
         "model_tf_order": ["15min", "30min", "1h", "4h", "1d"],
@@ -181,7 +181,7 @@ DEFAULT_CFG: dict[str, Any] = {
     # RUNNER CFG
     # ══════════════════════════════════════════════════════════════════════
     "runner_cfg": {
-        "device": "cuda",
+        "device": "auto",  # cuda if an NVIDIA GPU is available, else cpu
         "initial_capital": 100000.0,
         "mode": "train",
         "arbiter_bonus": 0,

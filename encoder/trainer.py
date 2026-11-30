@@ -69,6 +69,8 @@ from .dataset import (
     discover_asset_parquets,
     discover_scaler_files_auto,
 )
+from .device import describe as describe_device
+from .device import resolve_device
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("encoder_trainer")
@@ -110,11 +112,12 @@ def set_global_seed(seed: int = 42, deterministic: bool = True, full_determinism
         torch.backends.cudnn.benchmark = False
         torch.backends.cudnn.deterministic = True
     if full_determinism:
+        # cuBLAS reads this when it starts: set it before the deterministic switch
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
         try:
             torch.use_deterministic_algorithms(True, warn_only=True)
         except Exception:
             pass
-        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     else:
         # IMPORTANT: use_deterministic_algorithms is a GLOBAL process flag.
         # If a previous run in the same Python session turned it on, it stays
@@ -1042,9 +1045,11 @@ def resume_checkpoint(
     session_head=None,
     pdhl_head=None,
     regime_quality_head=None,
-    map_location=None,
+    map_location="cpu",
 ) -> dict:
-    """Loads a checkpoint — only the active v28 heads."""
+    """Loads a checkpoint — only the active v28 heads. Tensors are mapped to
+    ``map_location`` (default CPU) so a GPU checkpoint resumes on a CPU machine; the
+    modules and the optimizer copy them to their own device."""
     ckpt = torch.load(path, map_location=map_location, weights_only=False)
 
     def _try_load(module, key):
@@ -1544,10 +1549,8 @@ def train_pretrainer_with_contrastive(conf: dict[str, Any]):
             raise RuntimeError("[BOOTSTRAP] Missing train_start/end")
         logger.info(f"[BOOTSTRAP] {train_start}->{train_end}")
 
-    device_str = (conf.get("trainer", {}) or {}).get("device", None) or (
-        "cuda" if torch.cuda.is_available() else "cpu"
-    )
-    device = torch.device(device_str)
+    device = resolve_device((conf.get("trainer", {}) or {}).get("device", None))
+    logger.info("[DEVICE] %s", describe_device(device))
     seq_len = int(conf["seq_len"])
     batch_size = int(conf["batch_size"])
     base_lr = float(conf["lr"])
@@ -1581,6 +1584,17 @@ def train_pretrainer_with_contrastive(conf: dict[str, Any]):
                 def autocast_ctx_factory():
                     return nullcontext()
 
+    elif bool(conf.get("amp_cpu_bf16", False)) and device.type == "cpu" and not debug_mode:
+        # bfloat16 autocast on the CPU: same mixed-precision code path as the GPU
+        # (no scaler needed, bf16 has the fp32 range). Used by the tests to catch
+        # dtype mismatches that would only show up on a CUDA machine.
+        use_amp = False
+        amp_scaler = None
+
+        def autocast_ctx_factory():
+            return torch.autocast(device_type="cpu", dtype=torch.bfloat16)
+
+        logger.info("[AMP] CPU bfloat16 autocast ENABLED")
     else:
         use_amp = False
         amp_scaler = None
@@ -1816,7 +1830,7 @@ def train_pretrainer_with_contrastive(conf: dict[str, Any]):
                     shuffle=shuffle,
                     drop_last=drop_last,
                     num_workers=n,
-                    pin_memory=False,
+                    pin_memory=torch.cuda.is_available(),
                     prefetch_factor=(prefetch if n > 0 else None),
                     persistent_workers=(n > 0),
                 )
@@ -4562,6 +4576,7 @@ def main(argv=None):
     )
     p.add_argument("--config", default=None, help="JSON file with config overrides")
     p.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE", help="single overrides")
+    p.add_argument("--device", help="auto (default: cuda if available), cuda, cuda:N or cpu")
     g = p.add_argument_group("walk-forward retrain")
     g.add_argument("--wf-tag", help="e.g. WF7_2026H1")
     g.add_argument("--train-end", help="last training day, e.g. 2025-12-31")
@@ -4590,6 +4605,8 @@ def main(argv=None):
         "retrain_start_from": args.start_from,
     }
     overrides.update({k: v for k, v in cli.items() if v is not None})
+    if args.device:
+        overrides["trainer"] = {**overrides.get("trainer", {}), "device": args.device}
     conf = build_config(overrides, root=args.root, models_root=args.models_root)
 
     warnings.filterwarnings("ignore", category=FutureWarning)

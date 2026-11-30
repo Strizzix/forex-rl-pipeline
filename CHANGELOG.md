@@ -42,6 +42,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   picks among the available actions only. **(AI-assisted)**
 
 ### Added
+- GPU or CPU, same code: `encoder/device.py` resolves every device setting. `"auto"` (now the
+  default everywhere, the agent config had `"cuda"` hard-coded and failed on machines without a
+  GPU) picks CUDA when torch sees an NVIDIA GPU, otherwise the CPU; `"cuda"` without a GPU falls
+  back to the CPU with a warning; a missing `cuda:N` uses `cuda:0`. `--device` on the encoder,
+  agent and strategy-head commands; the device is logged at the start. **(AI-assisted)**
+- `amp_cpu_bf16`: bfloat16 autocast on the CPU, the same mixed-precision code path as FP16 on the
+  GPU, so the tests catch dtype mismatches without a GPU. The tests use `"auto"` and run on the
+  GPU when there is one. **(AI-assisted)**
 - `agent/market_calendar.py`: force close, entry lockout and swap rollover in New York time,
   shared by the env and the strategy-head labels. **(AI-assisted)**
 - `agent`: a WF stops with an error if its test period starts before the end of the encoder's
@@ -137,6 +145,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   **(AI-assisted)**
 
 ### Fixed
+- GPU / CPU portability: resuming an encoder checkpoint mapped its tensors to the device they
+  were saved on (a GPU checkpoint failed on a CPU machine); `PrefetchLoader` defaulted to CUDA
+  and checked the stream on the argument instead of the resolved device; the Noisy-net noise
+  was drawn on the CPU and copied to the GPU at every step; `pin_memory` was off on CUDA;
+  `CUBLAS_WORKSPACE_CONFIG` was set after the deterministic switch. The encoder returns float32
+  embeddings under autocast as well (without the LayerNorm the heads would get fp16 / bf16).
+  **(AI-assisted)**
 - `agent`, P&L units: the open trade was valued as price difference x lots, missing the
   pip value / pip size factor (~1e5): unrealized P&L, MFE / MAE, the MTM reward and the equity
   used for the daily drawdown were all ~0, and **force-closed trades were booked at ~0 R**

@@ -226,7 +226,8 @@ DEFAULT_CONFIG = {
     "ema_warmup_epochs": 2,
     "variance_loss_weight": 0.1,
     "dummy_reg": 1e-6,
-    "use_amp": True,
+    "use_amp": True,  # FP16 mixed precision, only on CUDA (ignored on the CPU)
+    "amp_cpu_bf16": False,  # bfloat16 autocast on the CPU (tests; slower on most CPUs)
     "trend_loss_exclude_tfs": ["15min"],  # too many samples per bar, overwhelms the gradient
     "label_exclude_tfs": ["15min"],
     # ── score weights (sum 1.0) ─────────────────────────────────────────────

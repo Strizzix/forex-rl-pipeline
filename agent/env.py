@@ -36,6 +36,7 @@ from encoder.components import (
     TrendMomentumHeadTF,
 )
 from encoder.dataset import autodetect_feature_columns, encoder_input_matrix
+from encoder.device import device_name
 
 from . import market_calendar as mcal
 
@@ -169,6 +170,7 @@ def load_encoder_from_checkpoint(
     None. The encoder carries `input_meta`: what dataset.encoder_input_matrix needs to
     rebuild its input (None in checkpoints saved before it was stored).
     """
+    device = device_name(device)  # a GPU checkpoint loads on a CPU machine and vice versa
     ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
     if not isinstance(ckpt, dict) or not any(
         k in ckpt for k in ("encoder_state", "encoder_state_dict", "model_state", "state_dict")
@@ -380,7 +382,7 @@ class MarketEnv:
                 self.spread_col,
                 float(config.get("default_spread", 0.0001)),
             )
-        self.device = config.get("device", "cpu")
+        self.device = device_name(config.get("device", "auto"))
         self.daily_dd_limit = float(config.get("daily_dd_limit", 0.02))
         self.daily_soft_penalty = float(config.get("daily_soft_penalty", 0.2))
         self.max_bars_per_trade = int(config.get("max_bars_per_trade", 48))
