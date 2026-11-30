@@ -45,3 +45,25 @@ def test_agent_defaults_run_on_this_machine():
     assert agent.device == expected
     assert next(agent.online.parameters()).device.type == expected
     agent.online.sample_noise()  # noise drawn on the layers' device
+
+
+def test_miopen_off_on_amd_windows(monkeypatch):
+    """ROCm on Windows: MIOpen's run-time kernel compilation fails, so it is turned off."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.version, "hip", "7.2.1", raising=False)
+    monkeypatch.setattr(devmod.sys, "platform", "win32")
+    monkeypatch.delenv("FOREX_MIOPEN", raising=False)
+    monkeypatch.setattr(torch.backends.cudnn, "enabled", True)
+    assert resolve_device("auto") == torch.device("cuda")
+    assert torch.backends.cudnn.enabled is False
+    monkeypatch.setenv("FOREX_MIOPEN", "1")
+    resolve_device("cuda")
+    assert torch.backends.cudnn.enabled is True
+    # NVIDIA (no hip) and Linux keep cuDNN / MIOpen on; the CPU is untouched
+    monkeypatch.delenv("FOREX_MIOPEN")
+    monkeypatch.setattr(devmod.sys, "platform", "linux")
+    resolve_device("cuda")
+    assert torch.backends.cudnn.enabled is True
+    monkeypatch.setattr(devmod.sys, "platform", "win32")
+    resolve_device("cpu")
+    assert torch.backends.cudnn.enabled is True

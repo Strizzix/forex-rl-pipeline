@@ -288,7 +288,8 @@ EURGBP, EURNZD, NZDUSD (edit `config.ASSETS`).
 
 ### GPU or CPU
 
-The same code runs on an NVIDIA GPU (CUDA) and on the CPU. The device settings default to
+The same code runs on an NVIDIA GPU (CUDA), on an AMD GPU with a ROCm build of torch (seen as
+`cuda`; on Windows Radeon RX 7000 / 9000, see AMD's "PyTorch on Windows") and on the CPU. The device settings default to
 `"auto"`: CUDA when torch sees a GPU, the CPU otherwise. `"cuda"` on a machine without a GPU
 falls back to the CPU with a warning; checkpoints trained on one load on the other. Mixed
 precision (FP16) is used on the GPU only. The first log lines say which device is in use.
@@ -300,6 +301,9 @@ pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install torch --index-url https://download.pytorch.org/whl/cu126
 python -c "import torch; print(torch.cuda.is_available())"   # True = the GPU will be used
 ```
+
+On AMD under Windows MIOpen is switched off (its run-time kernel compilation fails in the
+current ROCm wheels) and PyTorch's own kernels are used; `FOREX_MIOPEN=1` turns it back on.
 
 To force one, every command takes `--device cpu` (or `cuda`, `cuda:1`), e.g.
 `python -m encoder.trainer ... --device cpu`. Running `pytest` on a GPU machine runs the tests

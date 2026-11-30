@@ -145,6 +145,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   **(AI-assisted)**
 
 ### Fixed
+- AMD GPUs (ROCm build of torch, Windows): the encoder training failed in the backward pass with
+  `miopenStatusUnknownError` — MIOpen compiles some kernels at run time and the compilation
+  fails in the ROCm 7.x Windows wheels (`'type_traits' file not found`). MIOpen is now off on
+  ROCm + Windows and PyTorch uses its own kernels; `FOREX_MIOPEN=1` / `0` overrides it. The
+  device log line says CUDA or ROCm. Found running the tests on a Radeon RX 9060 XT.
+  **(AI-assisted)**
 - GPU / CPU portability: resuming an encoder checkpoint mapped its tensors to the device they
   were saved on (a GPU checkpoint failed on a CPU machine); `PrefetchLoader` defaulted to CUDA
   and checked the stream on the argument instead of the resolved device; the Noisy-net noise
