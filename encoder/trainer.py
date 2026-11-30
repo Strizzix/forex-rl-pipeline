@@ -70,7 +70,7 @@ from .dataset import (
     discover_scaler_files_auto,
 )
 from .device import describe as describe_device
-from .device import resolve_device
+from .device import is_rocm, resolve_device
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("encoder_trainer")
@@ -1830,7 +1830,8 @@ def train_pretrainer_with_contrastive(conf: dict[str, Any]):
                     shuffle=shuffle,
                     drop_last=drop_last,
                     num_workers=n,
-                    pin_memory=torch.cuda.is_available(),
+                    # pinned memory helps on NVIDIA; on ROCm it only adds warnings
+                    pin_memory=torch.cuda.is_available() and not is_rocm(),
                     prefetch_factor=(prefetch if n > 0 else None),
                     persistent_workers=(n > 0),
                 )

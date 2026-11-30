@@ -383,6 +383,21 @@ class MarketEnv:
                 float(config.get("default_spread", 0.0001)),
             )
         self.device = device_name(config.get("device", "auto"))
+        # the encoder and the heads run on the env's device, wherever they were loaded
+        # (an encoder loaded on the CPU in an env on the GPU failed at the first state)
+        for _m in (
+            self.encoder,
+            self.regime_head,
+            self.outcome_head,
+            self.trend_head,
+            self.vol_head,
+            self.trend_mom_head,
+            self.regime_cont_head,
+            self.mktstr_head,
+            self.strategy_outcome_head,
+        ):
+            if isinstance(_m, torch.nn.Module):
+                _m.to(self.device)
         self.daily_dd_limit = float(config.get("daily_dd_limit", 0.02))
         self.daily_soft_penalty = float(config.get("daily_soft_penalty", 0.2))
         self.max_bars_per_trade = int(config.get("max_bars_per_trade", 48))

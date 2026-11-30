@@ -151,6 +151,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   ROCm + Windows and PyTorch uses its own kernels; `FOREX_MIOPEN=1` / `0` overrides it. The
   device log line says CUDA or ROCm. Found running the tests on a Radeon RX 9060 XT.
   **(AI-assisted)**
+- `MarketEnv` moves the encoder and the heads to its own device: an encoder loaded on the CPU
+  inside an env on the GPU failed at the first state (found on the same GPU run). Pinned
+  memory only on NVIDIA (on ROCm it only produced thousands of deprecation warnings).
+  **(AI-assisted)**
 - GPU / CPU portability: resuming an encoder checkpoint mapped its tensors to the device they
   were saved on (a GPU checkpoint failed on a CPU machine); `PrefetchLoader` defaulted to CUDA
   and checked the stream on the argument instead of the resolved device; the Noisy-net noise
