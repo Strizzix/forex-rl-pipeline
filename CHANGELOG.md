@@ -42,6 +42,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   picks among the available actions only. **(AI-assisted)**
 
 ### Added
+- `python -m encoder.compare_runs A B ...`: side-by-side table of encoder runs (epochs, time per
+  epoch, best epoch / score, strategy AUCs, trend and DI metrics at the best epoch), for A/B
+  tests such as `simclr_every`. The history now records `epoch` and `epoch_seconds`.
+  **(AI-assisted)**
 - `agent`: the env computes the frozen encoder and its heads (embedding, trend, regime,
   market structure, volatility, strategy head) once per WF for every bar, in batches, instead
   of once per step with batch 1 (`env_cfg.precompute_embeddings`, default on). Same states
@@ -135,6 +139,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   indicators), also copied to the scaled parquet. **(AI-assisted)**
 
 ### Changed
+- `encoder`, strategy labels on bid / ask (`outcome_spread_aware`, default on, with strict
+  execution): the simulation used mid prices with no spread. Now a buy stop triggers on the ask
+  and a sell stop on the bid (mid +- half the bar's mean spread, the asset's median where it is
+  missing), and the exits — TP, SL, breakeven — of a long are checked on the bid, of a short on
+  the ask, as they fill live. Encoders must be trained again for the new labels.
+  **(AI-assisted)**
 - `encoder`, bootstrap: running it again in a folder that holds an earlier run starts from
   scratch (with a warning) instead of silently resuming it — a full bootstrap after a 2-epoch
   test began at epoch 3 — and no longer inherits the earlier run's best score, which could
@@ -312,13 +322,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Suggested, not applied
 - **Encoder, contrastive cost**: SimCLR runs every `simclr_every` = 2 batches with two extra
-  encoder passes. Training the same bootstrap with `simclr_every=4` and comparing the
-  validation scores would say whether the time is worth it. **(AI-assisted review)**
+  encoder passes. Training the same bootstrap with `simclr_every=4` in another folder and
+  comparing the two with `python -m encoder.compare_runs` would say whether the time is worth
+  it. **(AI-assisted review)**
 - **License**: the repository has no `LICENSE` file; without one, nobody else may legally reuse the
   code. **(AI-assisted review)**
-- **Encoder, spread and costs**: the strategy labels use mid prices with no spread; a long stop
-  fills on the ask and its SL triggers on the bid. Adding half the spread (`spread_mean_15min`) to
-  entry and exits would make the labels closer to live fills. **(AI-assisted review)**
 
 ## [0.1.1] - 2026-11-20
 

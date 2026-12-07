@@ -377,3 +377,23 @@ def test_trainer_refuses_open_labelled_or_raw_inputs(tmp_path):
     check_input_schema(found, allow_open_labels=True)  # explicit opt-in: warning only
     with pytest.raises(RuntimeError, match="not scaled data"):
         check_input_schema({"EURUSD": str(folder / "EURUSD_bars15min_a.parquet")})
+
+
+def test_compare_runs(tmp_path):
+    from encoder.compare_runs import load_run, main
+
+    for name, scores in (("a", [0.1, 0.3, 0.2]), ("b", [0.2, 0.25])):
+        d = tmp_path / name
+        d.mkdir()
+        hist = {
+            "train": [
+                {"epoch": i + 1, "epoch_seconds": 60.0 * (i + 1)} for i in range(len(scores))
+            ],
+            "val": [{"score": s, "metrics": {"v28_session_side_auc": s + 0.4}} for s in scores],
+        }
+        (d / "pretrain_history_bootstrap.json").write_text(json.dumps(hist))
+    a = load_run(tmp_path / "a")
+    assert a["best_epoch"] == 2 and a["best_score"] == 0.3 and a["s_per_epoch"] == 120.0
+    assert a["v28_session_side_auc"] == pytest.approx(0.7)
+    rows = main([str(tmp_path / "a"), str(tmp_path / "b")])
+    assert [r["run"] for r in rows] == ["a", "b"]

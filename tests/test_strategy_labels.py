@@ -129,3 +129,41 @@ def test_be_saved_loss_is_down_weighted():
 def test_monday_previous_day(skip, expected):
     days = [dt.date(2024, 1, d) for d in (4, 5, 7, 8)]  # Thu, Fri, Sun stub, Mon
     assert previous_trading_days(days, skip_sunday=skip)[dt.date(2024, 1, 8)] == expected
+
+
+# ── bid / ask ─────────────────────────────────────────────────────────────────
+
+
+def test_spread_moves_fills_and_exits_to_bid_and_ask():
+    # long: entry 1.0, SL 0.99, TP 1.02 on mid prices; half spread 0.0005
+    hs = np.full(3, 0.0005)
+    hi, lo = _bars((1.001, 0.999), (1.0203, 1.0))
+    # mid reaches the TP, the bid (mid - 0.0005) doesn't: no TP
+    assert simulate_trade(hi, lo, 0, 1, 1.02, 0.99, +1)[:2] == (1, 1)
+    assert simulate_trade(hi, lo, 0, 1, 1.02, 0.99, +1, half_spread=hs)[:2] == (0, -1)
+    # the bid hits the SL before the mid does
+    hi, lo = _bars((1.001, 0.999), (1.001, 0.9903))
+    assert simulate_trade(hi, lo, 0, 1, 1.02, 0.99, +1)[:2] == (0, -1)
+    assert simulate_trade(hi, lo, 0, 1, 1.02, 0.99, +1, half_spread=hs)[:2] == (1, 0)
+    # short: exits on the ask
+    hi, lo = _bars((1.0005, 0.999), (1.0, 0.9794))  # ask low 0.9799
+    assert simulate_trade(hi, lo, 0, 1, 0.98, 1.01, -1, half_spread=hs)[:2] == (1, 1)
+    hi, lo = _bars((1.0005, 0.999), (1.0, 0.9798))  # mid at the TP, ask 0.9803 isn't
+    assert simulate_trade(hi, lo, 0, 1, 0.98, 1.01, -1, half_spread=hs)[:2] == (0, -1)
+
+
+def test_stop_fills_on_the_ask_and_bid():
+    hs = np.full(2, 0.0002)
+    cl = np.array([0.9990, 1.0])
+    # buy stop at 1.0005: mid high 1.0003 + 0.0002 = ask 1.0005 -> filled
+    assert not stop_order_filled(
+        np.array([0.999, 1.0003]), np.array([0.998, 0.999]), cl, NO_BREAK, 1, 1.0005, +1
+    )
+    assert stop_order_filled(
+        np.array([0.999, 1.0003]), np.array([0.998, 0.999]), cl, NO_BREAK, 1, 1.0005, +1, hs
+    )
+    # sell stop at 0.9985: mid low 0.9987 - 0.0002 = bid 0.9985 -> filled
+    cl_s = np.array([0.9995, 0.0])
+    assert stop_order_filled(
+        np.array([1.0, 1.0]), np.array([0.999, 0.9987]), cl_s, NO_BREAK, 1, 0.9985, -1, hs
+    )

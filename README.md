@@ -142,7 +142,8 @@ With `outcome_strict_execution` (default) the simulation is executable: the stop
 only if it was resting at the bar open and the bar reaches the entry price; the fill bar is
 part of the TP/SL scan; anything whose order inside a bar is unknown counts as a loss with a
 low weight; the horizon stops at weekend/holiday breaks; Monday's previous day is Friday.
-`outcome_strict_execution=false` gives back the historical labels.
+Fills and exits are on bid / ask (mid +- half the bar's mean spread,
+`outcome_spread_aware`). `outcome_strict_execution=false` gives back the historical labels.
 
 **Training** (`encoder/trainer.py`):
 
@@ -354,7 +355,14 @@ epochs (6, not before epoch `early_stopping_min_epochs` = 8; `0` turns it off). 
 again in the same folder starts from scratch; `--resume` continues the interrupted run from its
 last epoch instead. To compare the cost / quality of the contrastive part, train the same
 bootstrap with `--set simclr_every=4` (SimCLR views every 4 batches instead of 2) in another
-results folder and compare the validation scores.
+results folder and compare them:
+
+```bash
+python -m encoder.trainer --class Majors --mode bootstrap --results-dir D:/Models/AB/simclr2
+python -m encoder.trainer --class Majors --mode bootstrap --results-dir D:/Models/AB/simclr4 \
+    --set simclr_every=4
+python -m encoder.compare_runs D:/Models/AB/simclr2 D:/Models/AB/simclr4
+```
 
 ### Training the agent
 

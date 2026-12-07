@@ -1696,6 +1696,7 @@ def train_pretrainer_with_contrastive(conf: dict[str, Any]):
         outcome_pdhl_di_gate=bool(conf.get("outcome_pdhl_di_gate", True)),
         outcome_pdhl_di_thresh=float(conf.get("outcome_pdhl_di_thresh", 0.15)),
         outcome_strict_execution=bool(conf.get("outcome_strict_execution", True)),
+        outcome_spread_aware=bool(conf.get("outcome_spread_aware", True)),
         outcome_pdhl_sl_r=float(conf.get("outcome_pdhl_sl_r", 1.0)),
         strategy_pdhl_horizon_bars=int(conf.get("strategy_pdhl_horizon_bars", 64)),
         # ── v28: regime quality labels ────────────────────────────────────────────
@@ -2712,6 +2713,7 @@ def train_pretrainer_with_contrastive(conf: dict[str, Any]):
     _es_best = best_score_bootstrap if training_mode == "bootstrap" else best_score_retrain
     _es_best_epoch = start_epoch - 1
     for epoch in range(start_epoch, end_epoch + 1):
+        _t_epoch0 = time.time()
 
         # long/short correlation of the last batch, per head. It's the MEASURE
         # of the anti-phase: worth watching even with w_antiphase=0, because it
@@ -4503,6 +4505,8 @@ def train_pretrainer_with_contrastive(conf: dict[str, Any]):
             else:
                 logger.warning("[STRUCTURAL DRIFT] Checkpoint SKIPPED ep=%d", epoch)
 
+            running["epoch"] = epoch
+            running["epoch_seconds"] = round(time.time() - _t_epoch0, 1)  # train + validation
             history["train"].append(running)
             history["val"].append(
                 {
@@ -4585,6 +4589,8 @@ def train_pretrainer_with_contrastive(conf: dict[str, Any]):
                     epoch,
                     last_clean_live_epoch,
                 )
+            running["epoch"] = epoch
+            running["epoch_seconds"] = round(time.time() - _t_epoch0, 1)  # train + validation
             history["train"].append(running)
             _save_history()
     _save_history()

@@ -120,21 +120,26 @@ def stop_order_filled(
     i: int,
     entry: float,
     direction: int,
+    half_spread: Optional[np.ndarray] = None,
 ) -> bool:
     """
     Strict fill of a stop order in bar ``i``. The order must be resting at the bar
     open — the previous close still on the near side of the entry, with no market
     break in between (a bar that opens beyond the entry is a gap, not a fill at the
     entry) — and the bar must reach the entry price itself, not just the level.
+    With ``half_spread`` (per bar) the prices are mid: a buy stop triggers on the ask
+    (mid + half spread), a sell stop on the bid (mid - half spread).
     """
     if i < 1 or break_after[i - 1]:
         return False
     prev_close = float(close[i - 1])
     if not np.isfinite(prev_close):
         return False
+    hs_prev = 0.0 if half_spread is None else float(half_spread[i - 1])
+    hs = 0.0 if half_spread is None else float(half_spread[i])
     if direction == 1:
-        return prev_close < entry and float(hi[i]) >= entry
-    return prev_close > entry and float(lo[i]) <= entry
+        return prev_close + hs_prev < entry and float(hi[i]) + hs >= entry
+    return prev_close - hs_prev > entry and float(lo[i]) - hs <= entry
 
 
 def simulate_trade(
@@ -152,6 +157,7 @@ def simulate_trade(
     be_rr: float = 0.0,
     be_trigger_r: float = 0.25,
     be_offset_r: float = 0.07,
+    half_spread: Optional[np.ndarray] = None,
 ) -> tuple[np.int8, np.int8, np.int8, float]:
     """
     Outcome of a trade filled in bar ``e_idx``: ``(hit, side, be_reachable, weight)``.
@@ -174,6 +180,9 @@ def simulate_trade(
     be_reachable live exits at break-even and gets a lower weight; in strict mode a
     win gets it only if, after the trigger bar, price came back to the BE stop
     (entry + ``be_offset_r`` R) before or in the TP bar.
+
+    ``half_spread`` (per bar, prices are mid): a long exits on the bid (TP, SL and BE are
+    checked on mid - half spread), a short on the ask (mid + half spread).
     """
     n = len(hi)
     if strict:
@@ -189,6 +198,9 @@ def simulate_trade(
         truncated = False
     fh = hi[start:stop]
     fl = lo[start:stop]
+    if half_spread is not None:
+        hs = half_spread[start:stop]
+        fh, fl = (fh - hs, fl - hs) if direction == 1 else (fh + hs, fl + hs)
     no_outcome = np.int8(-1 if truncated else 0)
     if len(fh) == 0:
         return no_outcome, np.int8(-1), np.int8(0), 0.0
@@ -531,6 +543,8 @@ class MarketPretrainConfig:
     # - Monday's previous day for PDH/PDL is Friday, not the Sunday-evening stub.
     # False reproduces the historical labels.
     outcome_strict_execution: bool = True
+    # entries and exits on bid / ask (mid +- half the bar's mean spread) instead of mid
+    outcome_spread_aware: bool = True
 
     # ── v28: RegimeQualityHead labels ─────────────────────────────────────────
     # label=1 if the session (32 bars after end_idx) has at least 1 TP over N entries
@@ -1924,6 +1938,20 @@ class MarketPretrainDataset(Dataset):
         _pdh_by_date = {}  # date → (pdh, pdl, day_range)  [PREVIOUS day]
 
         _strict = bool(getattr(cfg, "outcome_strict_execution", True))
+        # bid / ask from the mid prices and the bar's mean spread (missing -> the asset's
+        # median spread): entries fill on the ask (long) / bid (short), exits on the other
+        _half_spread = None
+        # (strict execution only: outcome_strict_execution=False keeps the old labels)
+        if _strict and bool(getattr(cfg, "outcome_spread_aware", True)):
+            _sp = _get_raw("spread_mean_15min_raw")
+            if _sp is not None and np.isfinite(_sp).any():
+                _med = float(np.nanmedian(_sp))
+                _half_spread = 0.5 * np.where(np.isfinite(_sp) & (_sp >= 0), _sp, _med)
+            else:
+                logger.warning(
+                    "[DATASET] %s: no spread column, strategy labels on mid prices",
+                    str(getattr(self, "asset_name", "")).upper(),
+                )
         _strict_fill = _strict and bool(np.isfinite(cl_raw).any())
         if _strict and not _strict_fill:
             logger.warning(
@@ -2039,6 +2067,7 @@ class MarketPretrainDataset(Dataset):
                 be_rr=_be_rr[0] if _be_on else 0.0,
                 be_trigger_r=_be_trig_r,
                 be_offset_r=_be_off_r,
+                half_spread=_half_spread,
             )
             _be_last[0] = be_reach
             _conf_last[0] = conf
@@ -2124,7 +2153,9 @@ class MarketPretrainDataset(Dataset):
         _dbg_pdhl_labeled = 0
 
         def _stop_filled(i, entry, direction):
-            return stop_order_filled(hi_raw, lo_raw, cl_raw, _break_after, i, entry, direction)
+            return stop_order_filled(
+                hi_raw, lo_raw, cl_raw, _break_after, i, entry, direction, _half_spread
+            )
 
         # ── Main loop, in chronological order ─────────────────────────────────
         for end_idx in sorted(self.indices):
