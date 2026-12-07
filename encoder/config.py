@@ -244,6 +244,12 @@ DEFAULT_CONFIG = {
     "emb_max_points": 2048,
     "emb_seed": 0,
     "resume_from": None,
+    "resume": False,  # continue the run in the results folder (--resume)
+    # stop when the validation score hasn't improved for `patience` epochs (0 = off);
+    # bootstrap, and retrain with retrain_save_mode="best"
+    "early_stopping_patience": 6,
+    "early_stopping_min_epochs": 8,
+    "early_stopping_min_delta": 0.0,
     # ── training mode ───────────────────────────────────────────────────────
     "training_mode": "bootstrap",  # "bootstrap" | "retrain"
     # walk-forward schedule (half-yearly), e.g.:

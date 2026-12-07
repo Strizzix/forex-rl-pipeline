@@ -1859,6 +1859,43 @@ def _parse_value(text):
         return text
 
 
+def summarize_seeds(roots: dict[int, str]) -> dict:
+    """
+    Mean / std / min / max over seeds of every number in the "global" block of the
+    eval_summary_*.json (test) and val_summary_*.json (simulated live) of each WF folder.
+    A gain smaller than the spread across seeds is noise, not an improvement.
+    """
+    per: dict[str, dict[str, dict[str, list[float]]]] = {}
+    for seed, root in roots.items():
+        for path in sorted(Path(root).glob("*/*_summary_*.json")):
+            kind = path.name.split("_summary_")[0]  # eval / val
+            if kind not in ("eval", "val"):
+                continue
+            try:
+                glob_block = json.loads(path.read_text(encoding="utf-8")).get("global", {})
+            except Exception as e:
+                logger.warning("[SEEDS] %s unreadable: %s", path, e)
+                continue
+            key = f"{path.parent.name}/{kind}"
+            for name, value in glob_block.items():
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    if math.isfinite(float(value)):
+                        per.setdefault(key, {}).setdefault(name, {})[seed] = float(value)
+    out = {"seeds": sorted(roots), "runs": {str(k): v for k, v in roots.items()}, "wf": {}}
+    for key, metrics in sorted(per.items()):
+        out["wf"][key] = {
+            name: {
+                "mean": float(np.mean(list(by_seed.values()))),
+                "std": float(np.std(list(by_seed.values()), ddof=1)) if len(by_seed) > 1 else 0.0,
+                "min": float(min(by_seed.values())),
+                "max": float(max(by_seed.values())),
+                "by_seed": {str(k): v for k, v in sorted(by_seed.items())},
+            }
+            for name, by_seed in sorted(metrics.items())
+        }
+    return out
+
+
 def main(argv=None):
     import argparse
 
@@ -1878,6 +1915,13 @@ def main(argv=None):
     p.add_argument("--config", help="JSON file with config overrides")
     p.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE")
     p.add_argument("--device", help="auto (default: cuda if available), cuda, cuda:N or cpu")
+    p.add_argument(
+        "--seeds",
+        nargs="+",
+        type=int,
+        help="train / evaluate once per seed and write seeds_summary.json (mean / std); the "
+        "first seed is the run the joint runs pick up, the others go to <save_root>_seed<N>",
+    )
     p.add_argument(
         "--init-majors", help="joint runs: Majors agent to start from (default: last Run1 WF)"
     )
@@ -1931,14 +1975,34 @@ def main(argv=None):
         if cfg.get("keepalive", False):
             keepalive_thread = KeepaliveThread(interval_seconds=cfg.get("keepalive_interval", 300))
             keepalive_thread.start()
-        out = run_pipeline(
-            majors_data_dir=str(scaled / "Majors"),
-            minors_data_dir=str(scaled / "Minors"),
-            majors_encoder_ckpt=encoders["Majors"] or None,
-            minors_encoder_ckpt=encoders["Minors"] or None,
-            cfg_override=cfg,
-            do_train=False if args.eval_only else None,
-        )
+
+        def _run(run_cfg):
+            return run_pipeline(
+                majors_data_dir=str(scaled / "Majors"),
+                minors_data_dir=str(scaled / "Minors"),
+                majors_encoder_ckpt=encoders["Majors"] or None,
+                minors_encoder_ckpt=encoders["Minors"] or None,
+                cfg_override=run_cfg,
+                do_train=False if args.eval_only else None,
+            )
+
+        if not args.seeds:
+            out = _run(cfg)
+        else:
+            roots = {}
+            for k, seed in enumerate(args.seeds):
+                run_cfg = copy.deepcopy(cfg)
+                run_cfg["seed"] = int(seed)
+                if k > 0:
+                    run_cfg["save_root"] = f"{str(cfg['save_root']).rstrip('/')}_seed{seed}"
+                roots[int(seed)] = run_cfg["save_root"]
+                logger.info("[SEEDS] seed %d -> %s", seed, run_cfg["save_root"])
+                out = _run(run_cfg)
+            summary = summarize_seeds(roots)
+            path = os.path.join(roots[int(args.seeds[0])], "seeds_summary.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(summary, f, indent=2)
+            logger.info("[SEEDS] %d seeds summarised in %s", len(roots), path)
         logger.info("[%s] pipeline done. Output keys: %s", args.run, list(out.keys()))
         return out
     finally:

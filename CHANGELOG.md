@@ -42,6 +42,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   picks among the available actions only. **(AI-assisted)**
 
 ### Added
+- `agent`: the env computes the frozen encoder and its heads (embedding, trend, regime,
+  market structure, volatility, strategy head) once per WF for every bar, in batches, instead
+  of once per step with batch 1 (`env_cfg.precompute_embeddings`, default on). Same states
+  (test to 1e-4); on a CPU a step goes from ~16.5 ms to ~0.16 ms after a one-off pass that
+  costs about half a step-by-step epoch. **(AI-assisted)**
+- `agent.pipeline --seeds 42 43 44`: the same run once per seed; `seeds_summary.json` holds
+  mean / std / min / max of every global metric per WF (test and simulated live). The first
+  seed is the canonical run, the others go to `<save_root>_seed<N>`. **(AI-assisted)**
+- `encoder`: early stopping on the validation score (`early_stopping_patience` 6,
+  `early_stopping_min_epochs` 8, `early_stopping_min_delta`; bootstrap, and retrain with
+  `retrain_save_mode="best"`). The best checkpoint is the same, the wasted epochs are not run.
+  **(AI-assisted)**
+- `encoder.trainer --resume`: continues the run in the results folder from its last epoch.
+  **(AI-assisted)**
 - GPU or CPU, same code: `encoder/device.py` resolves every device setting. `"auto"` (now the
   default everywhere, the agent config had `"cuda"` hard-coded and failed on machines without a
   GPU) picks CUDA when torch sees an NVIDIA GPU, otherwise the CPU; `"cuda"` without a GPU falls
@@ -121,6 +135,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   indicators), also copied to the scaled parquet. **(AI-assisted)**
 
 ### Changed
+- `encoder`, bootstrap: running it again in a folder that holds an earlier run starts from
+  scratch (with a warning) instead of silently resuming it — a full bootstrap after a 2-epoch
+  test began at epoch 3 — and no longer inherits the earlier run's best score, which could
+  stop the new run from ever saving its best checkpoint. `--resume` gives the old behaviour.
+  **(AI-assisted)**
+- `encoder`, training step: the GPU -> CPU syncs per step are gone where the value is only
+  logged or can be read from the CPU copy of the batch (running loss totals, anti-phase
+  accumulators, trend-head gradient norm, loss-EMA balancing now on the device in float64,
+  regimes and TF masks from the batch). The regime loss is one batched masked Huber and the
+  trend loss uses masked means: same values and gradients (tested to 1e-6) without a sync per
+  TF / signal. The contrastive stats stay tensors. **(AI-assisted)**
+- `encoder`, contrastive step: on SimCLR steps the encoder ran once more on the batch and the
+  result was thrown away (the full loss runs its own pass). Removing it plus the syncs makes a
+  CPU epoch ~18% faster (7.8 -> 6.1 s/it, full-size model); the dropout random stream shifts,
+  so runs are not bit-identical to before. **(AI-assisted)**
+- `agent`, env: per-step reads from cached numpy columns instead of `df.iloc[idx]` rows.
+  **(AI-assisted)**
 - `agent`: the mark-to-market reward is potential-based (`mtm_mode: "delta"`,
   gamma x phi' - phi with phi = `mtm_scale` x open R): it moves credit earlier in the trade, sums
   to ~0 over it and can't change which policy is best. `mtm_mode: "level"` is the documented
@@ -280,6 +311,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   labels and the backtest will no longer match.
 
 ### Suggested, not applied
+- **Encoder, contrastive cost**: SimCLR runs every `simclr_every` = 2 batches with two extra
+  encoder passes. Training the same bootstrap with `simclr_every=4` and comparing the
+  validation scores would say whether the time is worth it. **(AI-assisted review)**
 - **License**: the repository has no `LICENSE` file; without one, nobody else may legally reuse the
   code. **(AI-assisted review)**
 - **Encoder, spread and costs**: the strategy labels use mid prices with no spread; a long stop

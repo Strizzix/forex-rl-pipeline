@@ -349,6 +349,13 @@ python -m encoder.trainer --config my_run.json      # several overrides in a JSO
 The scaled data must come from the current `data_management` (bar-close labels): an encoder
 trained on the older open-labelled data should be bootstrapped again on the new data.
 
+A bootstrap stops when the validation score hasn't improved for `early_stopping_patience`
+epochs (6, not before epoch `early_stopping_min_epochs` = 8; `0` turns it off). Running it
+again in the same folder starts from scratch; `--resume` continues the interrupted run from its
+last epoch instead. To compare the cost / quality of the contrastive part, train the same
+bootstrap with `--set simclr_every=4` (SimCLR views every 4 batches instead of 2) in another
+results folder and compare the validation scores.
+
 ### Training the agent
 
 ```bash
@@ -368,7 +375,16 @@ python -m agent.pipeline --run run2_joint --init-majors path/to/Majors_agent_WF5
 python -m agent.pipeline --run run3_joint --eval-only
 python -m agent.pipeline --run run1_majors --set device=cpu rainbow_cfg='{"lr": 1e-4}'
 python -m agent.pipeline --run run1_majors --config my_run.json
+
+# the same run with 3 seeds: seeds_summary.json has mean / std / min / max per WF
+python -m agent.pipeline --run run1_majors --seeds 42 43 44
 ```
+
+The env computes the frozen encoder and heads once per WF for every bar, in batches
+(`env_cfg.precompute_embeddings`, on by default), instead of once per step. With `--seeds`
+the first seed's run is the one the joint runs pick up; the others go to
+`<save_root>_seed<N>`. A difference between two settings smaller than the spread across seeds
+is noise.
 
 `--set` values are JSON (nested dicts are merged one level deep). `keepalive: true` presses
 Shift every few minutes during long runs on a remote desktop; it needs `pyautogui`, which is

@@ -444,6 +444,50 @@ def test_env_state_and_steps(models_root, data_root):
     assert env.get_valid_action_mask() == [True, False, False, False, False]
 
 
+def _env_pair(models_root, data_root):
+    """The same env with the encoder outputs precomputed and computed step by step."""
+    t = load_encoder_from_checkpoint(_agent_ckpt(models_root), device="cpu")
+    enc, _, regime, trend, vol, outcome, tmom, rcont, mkt, soh = t
+    df = ensure_datetime_index_utc(pd.read_parquet(_parquet(data_root)))
+    envs = []
+    for pre in (True, False):
+        cfg = copy.deepcopy(DEFAULT_CFG["env_cfg"])
+        cfg.update(TINY["env_cfg"])
+        cfg["precompute_embeddings"] = pre
+        cfg["slippage_noise"] = 0.0
+        envs.append(
+            MarketEnv(
+                df.loc["2022-01-10":"2022-01-20"],
+                enc,
+                regime,
+                cfg,
+                trend_head=trend,
+                vol_head=vol,
+                outcome_head=outcome,
+                trend_mom_head=tmom,
+                regime_cont_head=rcont,
+                mktstr_head=mkt,
+                strategy_outcome_head=soh,
+                asset_name="EURUSD",
+            )
+        )
+    return envs
+
+
+def test_precomputed_encoder_outputs_give_the_same_states(models_root, data_root):
+    fast, slow = _env_pair(models_root, data_root)
+    assert fast._pre is not None and slow._pre is None
+    s_fast, s_slow = fast.reset(start_idx=0), slow.reset(start_idx=0)  # padded first windows
+    np.testing.assert_allclose(s_fast, s_slow, atol=1e-4)
+    for action in [1, 0, 0, 2, 0, 3, 0, 4] * 8:
+        a, b = fast.step(action), slow.step(action)
+        np.testing.assert_allclose(a[0], b[0], atol=1e-4)
+        assert a[1] == pytest.approx(b[1], abs=1e-6) and a[2] == b[2]
+        if a[2]:
+            break
+    assert fast._strat_p_tp_tl == pytest.approx(slow._strat_p_tp_tl, abs=1e-5)
+
+
 # ── Config and CLI ────────────────────────────────────────────────────────────
 
 
@@ -588,6 +632,7 @@ def test_mtm_shaping_cancels_over_a_trade():
     total = 0.0
     for k, price in enumerate([1.0003, 1.0008, 0.9996, 1.0001]):
         env.df.iloc[5 + k, env.df.columns.get_loc("close_15min_raw")] = price
+        env._cols.clear()  # the env reads cached numpy columns
         total += env._mtm_reward(5 + k)
     env.position = None
     total += env._mtm_reward(9)
@@ -621,3 +666,49 @@ def test_env_and_runner_accept_cuda_on_any_machine():
     assert env.device == ("cuda" if torch.cuda.is_available() else "cpu")
     env.step(1)
     env.step(0)
+
+
+def test_summarize_seeds(tmp_path):
+    from agent.pipeline import summarize_seeds
+
+    roots = {}
+    for seed, pnl in ((1, 100.0), (2, 300.0)):
+        wf = tmp_path / f"run_seed{seed}" / "Majors_WF1"
+        wf.mkdir(parents=True)
+        (wf / "eval_summary_WF1.json").write_text(
+            json.dumps({"global": {"total_pnl": pnl, "win_rate": 0.5, "label": "x"}})
+        )
+        roots[seed] = str(tmp_path / f"run_seed{seed}")
+    out = summarize_seeds(roots)
+    m = out["wf"]["Majors_WF1/eval"]["total_pnl"]
+    assert m["mean"] == 200.0 and m["min"] == 100.0 and m["max"] == 300.0
+    assert m["std"] == pytest.approx(141.421356, rel=1e-6)
+    assert "label" not in out["wf"]["Majors_WF1/eval"]
+
+
+def test_pipeline_cli_seeds(data_root, models_root, tmp_path):
+    """--seeds: one run per seed, the first in the usual folder, and a seeds summary."""
+    _seed()
+    torch.set_num_threads(1)
+    config = tmp_path / "tiny.json"
+    config.write_text(json.dumps({**TINY, "save_root": "SeedTest/Majors"}))
+    main(
+        [
+            "--run",
+            "run1_majors",
+            "--root",
+            str(data_root),
+            "--models-root",
+            str(models_root),
+            "--config",
+            str(config),
+            "--seeds",
+            "7",
+            "8",
+        ]
+    )
+    runs = models_root / "Rainbow" / "runs" / "SeedTest"
+    summary = json.loads((runs / "Majors" / "seeds_summary.json").read_text())
+    assert summary["seeds"] == [7, 8]
+    assert (runs / "Majors_seed8").is_dir()
+    assert any(k.endswith("/eval") for k in summary["wf"])

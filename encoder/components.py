@@ -1163,6 +1163,12 @@ class DirectionalContrastiveLoss(nn.Module):
         return loss
 
 
+def _stat(x):
+    """A loss for the stats dict: kept as a detached tensor (float() it to read it), so
+    the training step doesn't wait for the GPU just to fill a log dict."""
+    return x.detach() if isinstance(x, torch.Tensor) else float(x)
+
+
 class ContrastivePretrainer:
     def __init__(
         self, encoder: nn.Module, proj_head: nn.Module, device: torch.device, config: dict[str, Any]
@@ -1443,21 +1449,9 @@ class ContrastivePretrainer:
             total = (z.sum() * 0.0) + eps_local
 
         stats = {
-            "cross_pos": (
-                float(loss_cross_pos.detach().cpu().item())
-                if isinstance(loss_cross_pos, torch.Tensor)
-                else float(loss_cross_pos)
-            ),
-            "cross_neg": (
-                float(loss_cross_neg.detach().cpu().item())
-                if isinstance(loss_cross_neg, torch.Tensor)
-                else float(loss_cross_neg)
-            ),
-            "simclr_batch": (
-                float(loss_simclr.detach().cpu().item())
-                if isinstance(loss_simclr, torch.Tensor)
-                else float(loss_simclr)
-            ),
+            "cross_pos": _stat(loss_cross_pos),
+            "cross_neg": _stat(loss_cross_neg),
+            "simclr_batch": _stat(loss_simclr),
         }
         return total, stats, z
 
@@ -1473,15 +1467,9 @@ class ContrastivePretrainer:
         regimes: Optional[list[Any]] = None,
     ) -> tuple[torch.Tensor, dict[str, float], torch.Tensor]:
         eps_local = 1e-12
-        _aid = _to_asset_id_tensor(asset_ids, seq_batch.device)
-        emb = self.encoder(seq_batch, asset_ids=_aid)
-        z = self.proj(emb)
-
-        if seq_batch.size(0) < 2:
-            zero_connected = (z.sum() * 0.0) + eps_local
-            return zero_connected, {"cross_pos": 0.0, "cross_neg": 0.0, "simclr_batch": 0.0}, z
-
-        if do_simclr:
+        if do_simclr and seq_batch.size(0) >= 2:
+            # the full loss runs its own encoder pass: computing one here first was a
+            # whole forward pass thrown away on every SimCLR step
             return self.compute_total_contrastive_loss(
                 seq_batch,
                 asset_ids,
@@ -1491,6 +1479,13 @@ class ContrastivePretrainer:
                 k_neg=k_neg,
                 regimes=regimes,
             )
+        _aid = _to_asset_id_tensor(asset_ids, seq_batch.device)
+        emb = self.encoder(seq_batch, asset_ids=_aid)
+        z = self.proj(emb)
+
+        if seq_batch.size(0) < 2:
+            zero_connected = (z.sum() * 0.0) + eps_local
+            return zero_connected, {"cross_pos": 0.0, "cross_neg": 0.0, "simclr_batch": 0.0}, z
 
         anchors_pos, positives_pos = self.compute_cross_asset_positive_pairs(
             z, asset_ids, timestamps=timestamps, regimes=regimes
@@ -1529,16 +1524,8 @@ class ContrastivePretrainer:
             total = (z.sum() * 0.0) + eps_local
 
         stats = {
-            "cross_pos": (
-                float(loss_cross_pos.detach().cpu().item())
-                if isinstance(loss_cross_pos, torch.Tensor)
-                else float(loss_cross_pos)
-            ),
-            "cross_neg": (
-                float(loss_cross_neg.detach().cpu().item())
-                if isinstance(loss_cross_neg, torch.Tensor)
-                else float(loss_cross_neg)
-            ),
+            "cross_pos": _stat(loss_cross_pos),
+            "cross_neg": _stat(loss_cross_neg),
             "simclr_batch": 0.0,
         }
         # update the memory bank AFTER the loss, so the current batch can't be

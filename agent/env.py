@@ -154,6 +154,14 @@ def _build_heads(ckpt: dict, hidden: int) -> dict[str, Optional[nn.Module]]:
     return heads
 
 
+_SOH_KEYS = tuple(
+    f"p_{kind}_{strat}_{side}"
+    for kind in ("hit", "tp")
+    for strat in ("trend", "mr")
+    for side in ("long", "short")
+)
+
+
 def load_encoder_from_checkpoint(
     checkpoint_path: str,
     device: str = "cpu",
@@ -455,10 +463,23 @@ class MarketEnv:
 
         self.close = self.df.get("close_15min_raw", self.df.get("close_15min", self.df.iloc[:, 0]))
         self._close_raw_col = "close_15min_raw" if "close_15min_raw" in self.df.columns else None
+        # numpy copies for the per-step reads (a df.iloc[idx] row costs ~100x more)
+        self._high_arr = np.asarray(self.high, dtype=np.float64)
+        self._low_arr = np.asarray(self.low, dtype=np.float64)
+        self._close_arr = np.asarray(self.close, dtype=np.float64)
+        self._cols: dict[str, Optional[np.ndarray]] = {}
 
         self.timestamps = list(self.df.index.to_pydatetime())
         self.trades_approved = 0
         self.trades_rejected = 0
+
+        # the encoder and the heads are frozen: their output for a bar never changes,
+        # so they run once over the whole df, in batches, instead of once per step
+        self._pre = (
+            self._precompute_encoder_outputs()
+            if self.encoder is not None and bool(config.get("precompute_embeddings", True))
+            else None
+        )
 
         self.reset()
 
@@ -589,12 +610,12 @@ class MarketEnv:
         """
         idx = min(self.current_step, len(self.df) - 1)
 
-        atr = max(float(self.df.iloc[idx].get(self.atr_col, 1e-6)), 1e-6) if self.atr_col else 1e-4
+        atr = max(float(self._v(self.atr_col, idx, 1e-6)), 1e-6) if self.atr_col else 1e-4
 
         close_now = (
-            float(self.df[self._close_raw_col].iloc[idx])
+            float(self._v(self._close_raw_col, idx))
             if self._close_raw_col
-            else float(self.close.iloc[idx])
+            else float(self._close_arr[idx])
         )
 
         result = np.zeros(n_future, dtype=np.float32)
@@ -603,9 +624,9 @@ class MarketEnv:
             if fi >= len(self.df):
                 break
             close_fut = (
-                float(self.df[self._close_raw_col].iloc[fi])
+                float(self._v(self._close_raw_col, fi))
                 if self._close_raw_col
-                else float(self.close.iloc[fi])
+                else float(self._close_arr[fi])
             )
             result[i - 1] = float(np.clip((close_fut - close_now) / atr, -3.0, 3.0))
 
@@ -678,13 +699,9 @@ class MarketEnv:
             return 0.0
 
         if self._close_raw_col and idx > 0:
-            close_now = float(self.df[self._close_raw_col].iloc[idx])
-            close_prev = float(self.df[self._close_raw_col].iloc[idx - 1])
-            atr = (
-                max(float(self.df.iloc[idx].get(self.atr_col, 1e-6)), 1e-6)
-                if self.atr_col
-                else 1e-4
-            )
+            close_now = float(self._v(self._close_raw_col, idx))
+            close_prev = float(self._v(self._close_raw_col, idx - 1))
+            atr = max(float(self._v(self.atr_col, idx, 1e-6)), 1e-6) if self.atr_col else 1e-4
             move = abs(close_now - close_prev) / atr
         else:
             move = 0.0
@@ -833,7 +850,7 @@ class MarketEnv:
           captures spread widening on news/macro spikes
         """
         if self.spread_col in self.df.columns:
-            val = self.df.iloc[idx].get(self.spread_col, np.nan)
+            val = self._v(self.spread_col, idx, np.nan)
             # unknown spread (one-sided quotes all bar): the fixed default, not free
             base = float(self.cfg.get("default_spread", 0.0001)) if pd.isna(val) else float(val)
         else:
@@ -848,7 +865,7 @@ class MarketEnv:
         # spread widens proportionally. Captures news/macro spikes.
         vol_mult = 1.0
         try:
-            vol_z = float(self.df.iloc[idx].get("volatility_15min", 0.0))
+            vol_z = float(self._v("volatility_15min", idx, 0.0))
             if vol_z > 1.0:
                 vol_mult = 1.0 + 0.5 * min(vol_z - 1.0, 4.0)  # cap at 1+0.5*4 = 3.0
         except Exception:
@@ -958,6 +975,22 @@ class MarketEnv:
         self._last_close_price = entry_price
         return True
 
+    def _v(self, col: Optional[str], idx: int, default: float = np.nan) -> float:
+        """df[col] at row idx, from a cached numpy column; ``default`` if the column is
+        missing (as ``df.iloc[idx].get(col, default)``)."""
+        if col is None:
+            return default
+        cols = self.__dict__.setdefault("_cols", {})
+        arr = cols.get(col, False)
+        if arr is False:
+            arr = (
+                pd.to_numeric(self.df[col], errors="coerce").to_numpy(dtype=np.float64)
+                if col in self.df.columns
+                else None
+            )
+            cols[col] = arr
+        return default if arr is None else arr[idx]
+
     def _open_r(self, price: float) -> float:
         """Result of the open position at ``price``, in R (1 R = entry-to-SL distance).
         Money = R x risk_amount, the same accounting as the SL / TP exits."""
@@ -971,8 +1004,8 @@ class MarketEnv:
 
     def _close_now(self, idx: int) -> float:
         if self._close_raw_col:
-            return float(self.df[self._close_raw_col].iloc[idx])
-        return float(self.close.iloc[idx])
+            return float(self._v(self._close_raw_col, idx))
+        return float(self._close_arr[idx])
 
     def _close_position(self, rr_result: float) -> tuple[float, float, int]:
         if self.position is None:
@@ -1013,8 +1046,8 @@ class MarketEnv:
     def _check_exit(self, idx: int) -> float:
         if self.position is None:
             return 0.0
-        high = float(self.high.iloc[idx])
-        low = float(self.low.iloc[idx])
+        high = float(self._high_arr[idx])
+        low = float(self._low_arr[idx])
         d = self.position["dir"]
 
         # spread at the close: every exit pays half the spread (bid-ask on the exit side)
@@ -1033,7 +1066,7 @@ class MarketEnv:
                        1.5 × spread  per gap ≥ 0.3 × ATR
             """
             atr = (
-                float(self_obj.df.iloc[idx].get(self_obj.atr_col_raw, 1e-4))
+                float(self_obj._v(self_obj.atr_col_raw, idx, 1e-4))
                 if self_obj.atr_col_raw
                 else 1e-4
             )
@@ -1176,25 +1209,132 @@ class MarketEnv:
         self.drawdown_trailing_history.append(self.drawdown_trailing)
 
     # ------------------------------------------------------------------
-    # _get_state — UNCHANGED from the DDQN version
+    # Encoder outputs of every bar (frozen encoder + heads), computed once
+    # ------------------------------------------------------------------
+
+    @torch.no_grad()
+    def _precompute_encoder_outputs(self, chunk: Optional[int] = None) -> dict:
+        """
+        Embedding and head outputs of the window ending at every row, in batches. The
+        windows are those of _get_state (left zero padding on the first bars), so the
+        state is the same as computing them step by step; only the summation order of
+        the batched kernels differs (~1e-6).
+        """
+        n, n_feat = self._enc_x.shape
+        L = self.seq_len
+        chunk = int(chunk or self.cfg.get("precompute_batch", 512))
+        padded = np.concatenate([np.zeros((L - 1, n_feat), dtype=np.float32), self._enc_x])
+        windows = np.lib.stride_tricks.sliding_window_view(padded, L, axis=0)  # [n, F, L]
+        n_tfs = len(self.model_tf_order)
+        use_ids = getattr(self.encoder, "asset_embedding", None) is not None
+        soh = self.strategy_outcome_head
+        soh_ctx = getattr(soh, "ctx_dim", 0) if soh is not None else 0
+        out: dict[str, list] = {}
+
+        def add(key, value):
+            out.setdefault(key, []).append(value.float().cpu().numpy())
+
+        for i in range(0, n, chunk):
+            w = windows[i : i + chunk].transpose(0, 2, 1)  # [B, L, F]
+            xb = torch.from_numpy(np.ascontiguousarray(w, dtype=np.float32)).to(self.device)
+            ids = (
+                torch.full((len(w),), self.asset_id, dtype=torch.long, device=self.device)
+                if use_ids
+                else None
+            )
+            emb = self.encoder(xb, asset_ids=ids)
+            B = emb.shape[0]
+            add("z", emb)
+            if self.trend_mom_head is not None:
+                add("tmom", self.trend_mom_head(emb).reshape(B, n_tfs))
+            elif self.trend_head is not None:
+                tl = self.trend_head(emb).reshape(B, n_tfs, -1)
+                add("tmom", torch.argmax(tl, dim=-1).float() - 1.0)
+            if self.regime_cont_head is not None:
+                add("rc", self.regime_cont_head(emb).reshape(B, n_tfs, -1))
+            if self.mktstr_head is not None:
+                ms = torch.softmax(self.mktstr_head(emb).reshape(B, n_tfs, 3), dim=-1)
+                add("brk", ms[..., 1] + ms[..., 2])
+            if self.vol_head is not None:
+                add("vp", self.vol_head(emb).reshape(B, n_tfs))
+            if soh is not None:
+                try:
+                    ctx = (
+                        torch.zeros(B, soh_ctx, device=self.device, dtype=torch.float32)
+                        if soh_ctx > 0
+                        else None
+                    )
+                    probs = soh.predict_all_combos(emb.float(), extra_context=ctx)
+                    for key in _SOH_KEYS:
+                        add(key, probs[key].reshape(B))
+                except Exception as e:  # same fallback as the step-by-step path
+                    logger.warning("[ENV] StrategyOutcomeHead skipped: %s", e)
+                    soh = None
+                    for key in _SOH_KEYS:
+                        out.pop(key, None)
+        return {k: np.concatenate(v) for k, v in out.items()}
+
+    # ------------------------------------------------------------------
+    # _get_state
     # ------------------------------------------------------------------
 
     def _get_state(self) -> np.ndarray:
         idx = min(self.current_step, len(self.df) - 1)
         start = idx - self.seq_len + 1
 
-        n_feat = 1 if self._enc_x is None else self._enc_x.shape[1]
-        if self._enc_x is None:
-            block = np.zeros((self.seq_len, n_feat), dtype=np.float32)
-        elif start >= 0:
-            block = self._enc_x[start : idx + 1]
-        else:  # first bars: zero padding on the left
-            block = np.zeros((self.seq_len, n_feat), dtype=np.float32)
-            block[-(idx + 1) :] = self._enc_x[: idx + 1]
+        pre = getattr(self, "_pre", None)
+        if pre is None and self.encoder is not None:
+            n_feat = self._enc_x.shape[1]
+            if start >= 0:
+                block = self._enc_x[start : idx + 1]
+            else:  # first bars: zero padding on the left
+                block = np.zeros((self.seq_len, n_feat), dtype=np.float32)
+                block[-(idx + 1) :] = self._enc_x[: idx + 1]
+            x_input = torch.from_numpy(np.ascontiguousarray(block)).unsqueeze(0).to(self.device)
 
-        x_input = torch.from_numpy(np.ascontiguousarray(block)).unsqueeze(0).to(self.device)
-
-        if self.encoder is not None:
+        if pre is not None:
+            tf_index = {tf: i for i, tf in enumerate(self.model_tf_order)}
+            t30, t1h, t4h, t1d = (tf_index[k] for k in ("30min", "1h", "4h", "1d"))
+            if "tmom" in pre:
+                tm = pre["tmom"][idx]
+                tmom_30m, tmom_1h, tmom_4h, tmom_1d = (
+                    float(tm[t30]),
+                    float(tm[t1h]),
+                    float(tm[t4h]),
+                    float(tm[t1d]),
+                )
+            else:
+                tmom_30m = tmom_1h = tmom_4h = tmom_1d = 0.0
+            if "rc" in pre:
+                rc = pre["rc"][idx]
+                four = rc.shape[1] >= 4
+                vr_30m, vr_1h, vr_4h = float(rc[t30, 0]), float(rc[t1h, 0]), float(rc[t4h, 0])
+                an_30m, an_4h = float(rc[t30, 1]), float(rc[t4h, 1])
+                adx_30m, adx_4h = float(rc[t30, 2]), float(rc[t4h, 2])
+                di_dir_30m = float(rc[t30, 3]) if four else 0.0
+                di_dir_4h = float(rc[t4h, 3]) if four else 0.0
+                di_dir_1h = float(rc[t1h, 3]) if four else 0.0
+                di_dir_1d = float(rc[t1d, 3]) if four else 0.0
+            else:
+                vr_30m = vr_1h = vr_4h = 0.5
+                an_30m = an_4h = adx_30m = adx_4h = 0.5
+                di_dir_30m = di_dir_4h = 0.0
+            if "brk" in pre:
+                br = pre["brk"][idx]
+                brk_prob_1h, brk_prob_4h, brk_prob_30m = (
+                    float(br[t1h]),
+                    float(br[t4h]),
+                    float(br[t30]),
+                )
+            else:
+                brk_prob_1h = brk_prob_4h = brk_prob_30m = 0.33
+            if "vp" in pre:
+                vol_pred_15m = float(pre["vp"][idx][tf_index["15min"]])
+                vol_pred_1h = float(pre["vp"][idx][t1h])
+            else:
+                vol_pred_15m = vol_pred_1h = 0.0
+            z = pre["z"][idx].astype(np.float32, copy=True)
+        elif self.encoder is not None:
             with torch.no_grad():
                 # asset_id for the AssetEmbedding: encoder trained with n_assets=5, embed_dim=8
                 # the TCN expects n raw features + 8 embedding channels
@@ -1336,23 +1476,19 @@ class MarketEnv:
         # ── Market indicators ─────────────────────────────────────────
         # BUG FIX v2: the real parquet columns are volatility_15min / volatility_1H
         # (StandardScaler -> z-score, already normalized), not vol_15m / vol_1h which don't exist
-        vol_15m = float(self.df.iloc[idx].get("volatility_15min", 0.0))
-        vol_1h = float(self.df.iloc[idx].get("volatility_1H", 0.0))
+        vol_15m = float(self._v("volatility_15min", idx, 0.0))
+        vol_1h = float(self._v("volatility_1H", idx, 0.0))
 
         # NEW v2: Volatility_regime = vol_roll / vol_mean (RobustScaler)
         # > 0  -> vol above its median (rising)
         # < 0  -> vol below its median (falling)
-        vol_regime_15m = float(self.df.iloc[idx].get("Volatility_regime_15min", 0.0))
-        vol_regime_1h = float(self.df.iloc[idx].get("Volatility_regime_1H", 0.0))
+        vol_regime_15m = float(self._v("Volatility_regime_15min", idx, 0.0))
+        vol_regime_1h = float(self._v("Volatility_regime_1H", idx, 0.0))
 
         # atr_norm for the NN: scaled column (StandardScaler z-score) -> range ~[-3,3]
         # atr_ref for price maths: raw column (e.g. 0.00120 for EURUSD)
-        atr_norm = (
-            float(self.df.iloc[idx].get(self.atr_col_scaled, 0.0)) if self.atr_col_scaled else 0.0
-        )
-        atr_ref_raw = (
-            float(self.df.iloc[idx].get(self.atr_col_raw, 1e-4)) if self.atr_col_raw else 1e-4
-        )
+        atr_norm = float(self._v(self.atr_col_scaled, idx, 0.0)) if self.atr_col_scaled else 0.0
+        atr_ref_raw = float(self._v(self.atr_col_raw, idx, 1e-4)) if self.atr_col_raw else 1e-4
         atr_ref_raw = max(atr_ref_raw, 1e-6)
 
         ts = pd.to_datetime(self.timestamps[idx])
@@ -1389,7 +1525,7 @@ class MarketEnv:
 
         # NEW v2: spread normalized by the raw ATR -> relative cost of opening
         # the spread column is RAW-ONLY (not scaled) -> divided directly by the raw ATR
-        spread_raw = float(self.df.iloc[idx].get(self.spread_col, 0.0))
+        spread_raw = float(self._v(self.spread_col, idx, 0.0))
         spread_norm = float(np.clip(spread_raw / (atr_ref + 1e-9), 0.0, 1.0))
 
         if self.position is not None:
@@ -1501,7 +1637,16 @@ class MarketEnv:
         # dir_edge      = max(p_tp_tl, p_tp_ml) - max(p_tp_ts, p_tp_ms)
         p_tp_tl = p_tp_ts = p_tp_ml = p_tp_ms = 0.25  # neutral default
         p_hit_tl = p_hit_ts = p_hit_ml = p_hit_ms = 0.5
-        if self.strategy_outcome_head is not None and self._last_z is not None:
+        if pre is not None and "p_tp_trend_long" in pre:
+            p_hit_tl = float(pre["p_hit_trend_long"][idx])
+            p_hit_ts = float(pre["p_hit_trend_short"][idx])
+            p_hit_ml = float(pre["p_hit_mr_long"][idx])
+            p_hit_ms = float(pre["p_hit_mr_short"][idx])
+            p_tp_tl = float(pre["p_tp_trend_long"][idx])
+            p_tp_ts = float(pre["p_tp_trend_short"][idx])
+            p_tp_ml = float(pre["p_tp_mr_long"][idx])
+            p_tp_ms = float(pre["p_tp_mr_short"][idx])
+        elif pre is None and self.strategy_outcome_head is not None and self._last_z is not None:
             try:
                 with torch.no_grad():
                     _z_t = torch.tensor(
@@ -1742,7 +1887,7 @@ class MarketEnv:
             r -= float(self.cfg.get("hold_reward_bad", 0.010))
 
         # Bonus low-volatility
-        vol15 = float(self.df.iloc[idx].get("volatility_15min", 0.0))
+        vol15 = float(self._v("volatility_15min", idx, 0.0))
         if vol15 < float(self.cfg.get("low_vol_threshold", -0.5)):
             r += float(self.cfg.get("hold_low_vol_bonus", 0.010))
 
@@ -1833,12 +1978,8 @@ class MarketEnv:
                     info["entry_blocked"] = "time_lockout"
                     reward += self._hold_reward(idx)
                 else:
-                    price = float(self.close.iloc[idx])
-                    atrv = (
-                        float(self.df.iloc[idx].get(self.atr_col_raw, 0.0))
-                        if self.atr_col_raw
-                        else 0.0
-                    )
+                    price = float(self._close_arr[idx])
+                    atrv = float(self._v(self.atr_col_raw, idx, 0.0)) if self.atr_col_raw else 0.0
                     direc = self._ACT_DIR[action]
                     strategy = self._ACT_STRATEGY[action]
                     if self._open_position(

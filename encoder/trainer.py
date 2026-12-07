@@ -475,14 +475,38 @@ def check_trend_monitor_alerts(
     return alerts, report
 
 
+def masked_huber_mean(pred: torch.Tensor, target: torch.Tensor, deltas) -> torch.Tensor:
+    """
+    Huber loss per (TF, signal) column of [B, n_tfs, n_sig], averaged over the columns
+    that have at least one valid target (> -900 and finite), each column a mean over its
+    valid rows. Same value as looping over the columns with F.huber_loss on the valid
+    rows, in a few batched kernels and without a GPU -> CPU sync per column.
+    """
+    n_sig = target.size(2)
+    d = torch.tensor(
+        [deltas[i] if i < len(deltas) else 0.1 for i in range(n_sig)],
+        device=target.device,
+        dtype=pred.dtype,
+    ).view(1, 1, n_sig)
+    valid = (target > -900.0) & torch.isfinite(target)
+    diff = torch.where(valid, pred - torch.where(valid, target, torch.zeros_like(target)), 0.0)
+    ad = diff.abs()
+    h = torch.where(ad < d, 0.5 * diff * diff, d * (ad - 0.5 * d))
+    count = valid.sum(dim=0)  # [n_tfs, n_sig]
+    col_mean = h.sum(dim=0) / count.clamp_min(1)
+    has = count > 0
+    return (col_mean * has).sum() / has.sum().clamp_min(1)
+
+
+def trend_head_grad_norm_t(trend_head: nn.Module) -> Optional[torch.Tensor]:
+    """L2 norm of the trend head's gradients, left on the device (no GPU -> CPU sync)."""
+    norms = [p.grad.detach().float().norm(2) for p in trend_head.parameters() if p.grad is not None]
+    return torch.linalg.vector_norm(torch.stack(norms)) if norms else None
+
+
 def compute_trend_head_grad_norm(trend_head: nn.Module) -> float:
-    total = 0.0
-    n = 0
-    for p in trend_head.parameters():
-        if p.grad is not None:
-            total += float(p.grad.data.norm(2).item() ** 2)
-            n += 1
-    return math.sqrt(total) if n > 0 else 0.0
+    g = trend_head_grad_norm_t(trend_head)
+    return float(g) if g is not None else 0.0  # one sync instead of one per parameter
 
 
 # =============================================================
@@ -2022,9 +2046,20 @@ def train_pretrainer_with_contrastive(conf: dict[str, Any]):
             qc = os.path.join(results_dir, f"retrain_full_{version_tag}.pth")
             conf["resume_from"] = qc if os.path.exists(qc) else find_best_checkpoint(results_dir)
     elif not conf.get("resume_from"):
+        # a bootstrap continues a previous run of the same folder only when asked
+        # (--resume): silently resuming made a new run start from an old one, e.g.
+        # a full bootstrap picking up a 2-epoch test at epoch 3
         latest = os.path.join(results_dir, "latest_checkpoint.pth")
         if os.path.exists(latest):
-            conf["resume_from"] = latest
+            if conf.get("resume"):
+                conf["resume_from"] = latest
+            else:
+                logger.warning(
+                    "[RESUME] %s holds an earlier run: starting from scratch and "
+                    "overwriting it (--resume to continue it instead)",
+                    results_dir,
+                )
+    _fresh_bootstrap = training_mode == "bootstrap" and not conf.get("resume_from")
 
     start_epoch = 1
     best_score_bootstrap = None
@@ -2061,7 +2096,10 @@ def train_pretrainer_with_contrastive(conf: dict[str, Any]):
                     _ds._regime_thresholds_by_tf = {}
 
         # ── Best score — first from its own file, then from the checkpoint ──
-    if training_mode == "bootstrap":
+    if training_mode == "bootstrap" and _fresh_bootstrap:
+        # a new run: the best score of an earlier run in the folder doesn't apply
+        best_score_bootstrap = None
+    elif training_mode == "bootstrap":
         best_score_bootstrap = load_best_score(results_dir, "bootstrap")
         if best_score_bootstrap is None:
             # fallback: read it from the checkpoint if there is one
@@ -2665,6 +2703,14 @@ def train_pretrainer_with_contrastive(conf: dict[str, Any]):
     # =========================
     # Epoch loop
     # =========================
+    # early stopping on the validation score: the best checkpoint is already saved,
+    # the epochs after `patience` without improvement only cost time
+    _es_patience = int(conf.get("early_stopping_patience", 0) or 0)
+    _es_min_epochs = int(conf.get("early_stopping_min_epochs", 0) or 0)
+    _es_min_delta = float(conf.get("early_stopping_min_delta", 0.0) or 0.0)
+    _es_on = _es_patience > 0 and (training_mode == "bootstrap" or retrain_save_mode == "best")
+    _es_best = best_score_bootstrap if training_mode == "bootstrap" else best_score_retrain
+    _es_best_epoch = start_epoch - 1
     for epoch in range(start_epoch, end_epoch + 1):
 
         # long/short correlation of the last batch, per head. It's the MEASURE
@@ -2866,28 +2912,42 @@ def train_pretrainer_with_contrastive(conf: dict[str, Any]):
                 _huber_d = float(conf.get("trend_momentum_huber_delta", 1.0))
                 _flat_thr = float(conf.get("tmom_flat_threshold", 0.15))
                 _sign_w = float(conf.get("tmom_sign_penalty_weight", 0.3))
+                # which TFs have valid / directional targets: decided on the CPU copy of
+                # the batch, so the loop needs no GPU -> CPU sync; the losses are masked
+                # means over the same rows as the boolean indexing they replace
+                _tgt_cpu = (
+                    _tmom_tgt_train.float()
+                    if isinstance(_tmom_tgt_train, torch.Tensor)
+                    else torch.tensor(_tmom_tgt_train, dtype=torch.float32)
+                )
+                _valid_cpu = (_tgt_cpu > -900.0) & torch.isfinite(_tgt_cpu)
+                _n_valid = _valid_cpu.sum(dim=0).tolist()
+                _n_dir = (_valid_cpu & (_tgt_cpu.abs() >= _flat_thr)).sum(dim=0).tolist()
                 for tf_i in range(t_scalars.size(1)):
                     if tf_i in trend_loss_exclude_idx:
+                        continue
+                    if not _n_valid[tf_i]:
                         continue
                     _tgt_i = _tmom_tgt_t[:, tf_i]
                     _pred_i = t_scalars[:, tf_i]
                     # Mask 1: skip sentinel + non-finite
                     _valid = (_tgt_i > -900.0) & torch.isfinite(_tgt_i)
-                    if not _valid.any():
-                        continue
-                    # Mask 2: flat filter — esclude |tmom| < threshold
-                    _dir_mask = _valid & (_tgt_i.abs() >= _flat_thr)
-                    if _dir_mask.any():
-                        _p = _pred_i[_dir_mask]
-                        _t = _tgt_i[_dir_mask]
-                        _huber = F.huber_loss(_p, _t, delta=_huber_d, reduction="mean")
-                        _sign_pen = F.relu(-_p * torch.sign(_t)).mean()
+                    _tgt_s = torch.where(_valid, _tgt_i, torch.zeros_like(_tgt_i))
+                    _h = F.huber_loss(_pred_i, _tgt_s, delta=_huber_d, reduction="none")
+                    if _n_dir[tf_i]:
+                        # Mask 2: flat filter — excludes |tmom| < threshold
+                        _dir_mask = _valid & (_tgt_i.abs() >= _flat_thr)
+                        _huber = torch.where(_dir_mask, _h, 0.0).sum() / _n_dir[tf_i]
+                        _sign_pen = (
+                            torch.where(_dir_mask, F.relu(-_pred_i * torch.sign(_tgt_s)), 0.0).sum()
+                            / _n_dir[tf_i]
+                        )
                         loss_trend_raw = loss_trend_raw + _huber + _sign_w * _sign_pen
                         trend_terms += 1
-                    elif _valid.any():
+                    else:
                         # completely flat TF: plain Huber so the gradient isn't lost
-                        loss_trend_raw = loss_trend_raw + F.huber_loss(
-                            _pred_i[_valid], _tgt_i[_valid], delta=_huber_d, reduction="mean"
+                        loss_trend_raw = (
+                            loss_trend_raw + torch.where(_valid, _h, 0.0).sum() / _n_valid[tf_i]
                         )
                         trend_terms += 1
             if trend_terms > 0:
@@ -2933,21 +2993,9 @@ def train_pretrainer_with_contrastive(conf: dict[str, Any]):
                 # Huber delta per signal: vol_regime=0.3, atr_norm=0.1, adx=0.1, di_dir=0.05
                 # di_direction in [-1,1] -> smaller delta for a precise gradient
                 _rc_deltas = [0.3, 0.1, 0.1, 0.05]  # v25: di_direction added
-                _rc_terms = 0
-                for _tf_i in range(_rc_tgt_t.size(1)):
-                    for _sig_i in range(_rc_tgt_t.size(2)):
-                        _tgt_s = _rc_tgt_t[:, _tf_i, _sig_i]
-                        _pred_s = _rc_pred[:, _tf_i, _sig_i]
-                        _valid = (_tgt_s > -900.0) & torch.isfinite(_tgt_s)
-                        if not _valid.any():
-                            continue
-                        _delta = _rc_deltas[_sig_i] if _sig_i < len(_rc_deltas) else 0.1
-                        loss_regime_raw = loss_regime_raw + F.huber_loss(
-                            _pred_s[_valid], _tgt_s[_valid], delta=_delta, reduction="mean"
-                        )
-                        _rc_terms += 1
-                if _rc_terms > 0:
-                    loss_regime_raw = loss_regime_raw / float(_rc_terms)
+                loss_regime_raw = masked_huber_mean(
+                    _rc_pred[:, : _rc_tgt_t.size(1), : _rc_tgt_t.size(2)], _rc_tgt_t, _rc_deltas
+                )
 
             # ── v28: SessionBreakoutHead loss ─────────────────────────────
             loss_session = torch.tensor(0.0, device=device)
@@ -3014,7 +3062,7 @@ def train_pretrainer_with_contrastive(conf: dict[str, Any]):
                         # accumulated over ALL batches: a single batch is too
                         # noisy a measure to decide whether to turn on the
                         # penalty. The mean is computed at the end of the epoch.
-                        _af_acc["session_sum"] += float(_corr.detach())
+                        _af_acc["session_sum"] += _corr.detach().float()
                         _af_acc["session_n"] += 1
                         if _w_af > 0:
                             loss_session = loss_session + _w_af * _corr.pow(2)
@@ -3058,7 +3106,7 @@ def train_pretrainer_with_contrastive(conf: dict[str, Any]):
                         _bc = _b - _b.mean()
                         _den = (_ac.norm() * _bc.norm()).clamp_min(1e-6)
                         _corr = (_ac * _bc).sum() / _den
-                        _af_acc["pdhl_sum"] += float(_corr.detach())
+                        _af_acc["pdhl_sum"] += _corr.detach().float()
                         _af_acc["pdhl_n"] += 1
                         if _w_af > 0:
                             loss_pdhl = loss_pdhl + _w_af * _corr.pow(2)
@@ -3107,9 +3155,16 @@ def train_pretrainer_with_contrastive(conf: dict[str, Any]):
                     kl_loss = torch.tensor(0.0, device=device)
 
             regimes_list = []
+            # the batch tensors are still on the CPU: read them there, not back from the GPU
+            _ic_cpu = batch.get("is_close", None)
+            _ic_cpu = (
+                _ic_cpu.bool()
+                if isinstance(_ic_cpu, torch.Tensor)
+                else torch.zeros((seq.size(0), n_tfs), dtype=torch.bool)
+            )
             try:
-                r_np = regime.detach().cpu().numpy()
-                ic_np = is_close.detach().cpu().numpy()
+                r_np = batch.get("regime").numpy()
+                ic_np = _ic_cpu.numpy()
                 for i in range(r_np.shape[0]):
                     vals = r_np[i]
                     mv = (ic_np[i].astype(bool)) & (vals >= 0)
@@ -3119,7 +3174,7 @@ def train_pretrainer_with_contrastive(conf: dict[str, Any]):
 
             do_simclr = ((batch_idx % simclr_every) == 0) and not debug_mode
             contrast_loss = torch.tensor(0.0, device=device)
-            if is_close.sum().item() >= 2:
+            if int(_ic_cpu.sum()) >= 2:
                 try:
                     contrast_loss, _s, _z = cp.compute_total_contrastive_loss_partial(
                         seq_batch=seq,
@@ -3141,15 +3196,20 @@ def train_pretrainer_with_contrastive(conf: dict[str, Any]):
             if use_ema_balancing:
 
                 def _ema(key, t, _alpha=_cur_ema_alpha):
-                    v = float(t.detach().cpu().item())
-                    loss_ema[key] = max(
-                        0.01,
-                        float(_alpha * loss_ema[key] + (1 - _alpha) * v),
+                    # on the device in float64, the same arithmetic as the Python floats
+                    # it replaces (a NaN loss is skipped, as max() did), without a sync
+                    v = t.detach().double()
+                    _new = _alpha * loss_ema[key] + (1 - _alpha) * v
+                    _floor = torch.full_like(v, 0.01)
+                    loss_ema[key] = torch.where(
+                        torch.isnan(_new), _floor, torch.maximum(_new, _floor)
                     )
                     # Cap amplification: never divide by less than 20% of current raw value.
                     # Prevents 10×+ amplification when a loss collapses faster than EMA adapts.
-                    _denom = max(loss_ema[key], v * 0.2, 0.01)
-                    return t / torch.tensor(_denom, device=t.device, dtype=torch.float32)
+                    _denom = torch.maximum(
+                        torch.maximum(loss_ema[key], torch.nan_to_num(v * 0.2, nan=0.0)), _floor
+                    )
+                    return t / _denom.float()
 
                 # EMA bypass for the trend in the first N epochs (default 3).
                 # Problem: in the very first steps loss_ema["trend"]≈1.0 (init);
@@ -3203,10 +3263,17 @@ def train_pretrainer_with_contrastive(conf: dict[str, Any]):
                         # LONG/SHORT_BRK are rare -> higher weight to balance
                         _mktstr_default_cw = conf.get("mktstructure_class_weights", [1.0, 6.0, 6.0])
                         _mktstr_terms = 0
+                        # TFs with at least one label, from the CPU copy (no sync)
+                        _mk_cpu = batch.get("mktstructure")
+                        _mk_has = (
+                            (torch.as_tensor(_mk_cpu) >= 0).any(dim=0).tolist()
+                            if not (isinstance(_mk_cpu, torch.Tensor) and _mk_cpu.is_cuda)
+                            else (_mktstr_tgt_all >= 0).any(dim=0).tolist()
+                        )
                         for _tf_i in range(_mktstr_tgt_all.size(1)):
                             _tgt_i = _mktstr_tgt_all[:, _tf_i]  # [B]
                             _lgits_i = _mktstr_logits_all[:, _tf_i, :]  # [B, 3]
-                            if not (_tgt_i >= 0).any():
+                            if not _mk_has[_tf_i]:
                                 continue
                             _tf_name = TF_LIST[_tf_i] if _tf_i < len(TF_LIST) else ""
                             _cw = torch.tensor(
@@ -3316,17 +3383,21 @@ def train_pretrainer_with_contrastive(conf: dict[str, Any]):
                 if (batch_idx + 1) % accum_steps == 0:
                     if gradient_clip > 0:
                         torch.nn.utils.clip_grad_norm_(model_params, gradient_clip)
-                    _grad_norm_accum.append(compute_trend_head_grad_norm(trend_head))
+                    _g = trend_head_grad_norm_t(trend_head)
+                    if _g is not None:
+                        _grad_norm_accum.append(_g)
                     optimizer.step()
                     optimizer.zero_grad()
 
-            running["task_total"] += float((loss_trend_raw + loss_regime_raw).detach().cpu().item())
-            running["contrast_total"] += float(contrast_loss.detach().cpu().item())
-            running["kl_total"] += float(kl_loss.detach().cpu().item())
-            running["dir_contrast_total"] += float(loss_dir_contrast.detach().cpu().item())
+            # summed on the device, read once at the end of the epoch (no sync per step)
+            running["task_total"] += (loss_trend_raw + loss_regime_raw).detach().float()
+            running["contrast_total"] += contrast_loss.detach().float()
+            running["kl_total"] += kl_loss.detach().float()
+            running["dir_contrast_total"] += loss_dir_contrast.detach().float()
             pbar.update(1)
 
         pbar.close()
+        running = {k: float(v) for k, v in running.items()}
         logger.info(
             "[TRAIN STATS] ep=%d batches=%d task=%.4f contrast=%.4f kl=%.4f " "dir_contrast=%.4f",
             epoch,
@@ -3366,7 +3437,9 @@ def train_pretrainer_with_contrastive(conf: dict[str, Any]):
                         + (1 - monitor_ema_alpha) * mean_val
                     )
                 epoch_trend_monitor[key] = trend_monitor_ema[key]
-        _grad_norm_mean = float(np.mean(_grad_norm_accum)) if _grad_norm_accum else 0.0
+        _grad_norm_mean = (
+            float(np.mean([float(g) for g in _grad_norm_accum])) if _grad_norm_accum else 0.0
+        )
         epoch_trend_monitor["grad_norm_trend_head"] = _grad_norm_mean
 
         monitor_alerts, monitor_report = check_trend_monitor_alerts(
@@ -4142,12 +4215,14 @@ def train_pretrainer_with_contrastive(conf: dict[str, Any]):
             # anti-phase: always measured, independent of w_antiphase
             # mean over all the batches of the epoch, not the last one
             metrics["antiphase_session"] = (
-                _af_acc["session_sum"] / _af_acc["session_n"]
+                float(_af_acc["session_sum"]) / _af_acc["session_n"]
                 if _af_acc["session_n"]
                 else float("nan")
             )
             metrics["antiphase_pdhl"] = (
-                _af_acc["pdhl_sum"] / _af_acc["pdhl_n"] if _af_acc["pdhl_n"] else float("nan")
+                float(_af_acc["pdhl_sum"]) / _af_acc["pdhl_n"]
+                if _af_acc["pdhl_n"]
+                else float("nan")
             )
             metrics["antiphase_n_batch"] = _af_acc["session_n"]
             metrics["v28_score"] = _v28_score
@@ -4444,6 +4519,20 @@ def train_pretrainer_with_contrastive(conf: dict[str, Any]):
             )
             _save_history()
 
+            if _es_on and score is not None and math.isfinite(float(score)):
+                if _es_best is None or float(score) > _es_best + _es_min_delta:
+                    _es_best, _es_best_epoch = float(score), epoch
+                elif epoch - _es_best_epoch >= _es_patience and epoch >= _es_min_epochs:
+                    logger.warning(
+                        "[EARLY STOP] ep=%d: no improvement for %d epochs (best %.6f at "
+                        "ep=%d), stopping",
+                        epoch,
+                        epoch - _es_best_epoch,
+                        _es_best,
+                        _es_best_epoch,
+                    )
+                    break
+
         else:
             if not skip_save:
                 save_checkpoint(
@@ -4578,6 +4667,7 @@ def main(argv=None):
     p.add_argument("--config", default=None, help="JSON file with config overrides")
     p.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE", help="single overrides")
     p.add_argument("--device", help="auto (default: cuda if available), cuda, cuda:N or cpu")
+    p.add_argument("--resume", action="store_true", help="continue the run in the results folder")
     g = p.add_argument_group("walk-forward retrain")
     g.add_argument("--wf-tag", help="e.g. WF7_2026H1")
     g.add_argument("--train-end", help="last training day, e.g. 2025-12-31")
@@ -4608,6 +4698,8 @@ def main(argv=None):
     overrides.update({k: v for k, v in cli.items() if v is not None})
     if args.device:
         overrides["trainer"] = {**overrides.get("trainer", {}), "device": args.device}
+    if args.resume:
+        overrides["resume"] = True
     conf = build_config(overrides, root=args.root, models_root=args.models_root)
 
     warnings.filterwarnings("ignore", category=FutureWarning)

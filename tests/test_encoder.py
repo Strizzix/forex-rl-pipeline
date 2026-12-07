@@ -141,6 +141,63 @@ def test_build_config_paths(tmp_path):
     assert DEFAULT_CONFIG["augment"]["jitter"] == 0.02
 
 
+def _tiny_sets(**kw):
+    sets = {
+        "seq_len": 32,
+        "batch_size": 16,
+        "step_stride": 32,
+        "num_workers": 0,
+        "aug_workers": 0,
+        "use_amp": False,
+        "use_global_seed": True,
+        "val_max_batches": 2,
+        "bootstrap_train_start": "2021-12-08",
+        "bootstrap_train_end": "2022-01-15",
+        "bootstrap_val_start": "2022-01-16",
+        "bootstrap_val_end": "2022-02-28",
+        "drift_anchor_start": "2021-12-15",
+        "drift_anchor_end": "2021-12-31",
+        "keepalive": False,
+        "tcn_channels": [16, 16, 32],
+        "gru_hidden": 32,
+        "proj_dim": 32,
+        "memory_bank_size": 256,
+        "emb_max_points": 128,
+        "drift_max_batches": 1,
+        "drift_max_points": 64,
+        "augment": {"use_gpu_augment": False},
+        "trainer": {"device": "auto"},
+    }
+    sets.update(kw)
+    return ["--set"] + [f"{k}={json.dumps(v)}" for k, v in sets.items()]
+
+
+def test_trainer_early_stop_and_explicit_resume(data_root, tmp_path):
+    """Early stopping ends the run; a second run starts fresh unless --resume is given."""
+    from encoder.trainer import main
+
+    out = tmp_path / "run"
+    base = ["--class", "Majors", "--mode", "bootstrap", "--root", str(data_root)]
+    base += ["--results-dir", str(out)]
+    # min_delta so large that nothing counts as an improvement after epoch 1
+    stop = _tiny_sets(
+        bootstrap_epochs=4,
+        early_stopping_patience=1,
+        early_stopping_min_epochs=1,
+        early_stopping_min_delta=1e9,
+    )
+    history = main(base + stop)
+    assert len(history["val"]) == 2  # epoch 1 = best, epoch 2 = no improvement -> stop
+
+    again = main(base + _tiny_sets(bootstrap_epochs=1, early_stopping_patience=0))
+    assert len(again["val"]) == 1  # from scratch, not from epoch 3
+
+    resumed = main(base + ["--resume"] + _tiny_sets(bootstrap_epochs=2, early_stopping_patience=0))
+    assert len(resumed["val"]) == 1  # only epoch 2 trained, epoch 1 came from the checkpoint
+    latest = torch.load(out / "latest_checkpoint.pth", map_location="cpu", weights_only=False)
+    assert latest["epoch"] == 2
+
+
 @pytest.mark.parametrize("struct, mixed", [(False, False), (True, True)])
 def test_trainer_smoke(data_root, tmp_path, struct, mixed):
     """One tiny bootstrap epoch through the CLI: checkpoints written and reloadable.
