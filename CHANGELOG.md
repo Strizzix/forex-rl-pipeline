@@ -14,7 +14,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   -1 R stop into -0.5, so a 1:1 MR trade looked like 2:1 and anything above a 33% win rate looked
   profitable; `reward_clip: 1.0, reward_clip_neg: 0.5` gives it back. The open-trade state
   features (unrealized R, MFE, MAE) and `bars_to_force_close` now carry real values (see Fixed).
-  **(AI-assisted)**
+  
 - Rows are now labelled at the bar **close** time (the row `10:15` holds the bar `[10:00, 10:15)`),
   so a timestamp is the moment its data is known and downstream code can't take a 15-minute
   look-ahead by mistake. Higher TFs are close-labelled as well (no more `shift(1)`) and reach the
@@ -68,10 +68,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   shared by the env and the strategy-head labels. **(AI-assisted)**
 - `agent`: a WF stops with an error if its test period starts before the end of the encoder's
   training data (`train_end` in the checkpoint), i.e. if the results would be in-sample for the
-  encoder. **(AI-assisted)**
+  encoder. 
 - `agent/diagnostics.py`: `counterfactual` report in every eval / val summary — each trade the
   agent wanted, replayed with the env rules (mean R, win rate) per stage that stopped it and
-  per entry-filter verdict, computed also with the filters off. **(AI-assisted)**
+  per entry-filter verdict, computed also with the filters off. 
 - `agent`: the joint runs (Run2 / Run3) evaluate every WF out of sample on the shared
   portfolio and save `eval_summary_<wf>.json`; before they only trained. **(AI-assisted)**
 - `agent/strategy_head.py`: the agent's `StrategyOutcomeHead` (P(hit) and P(TP first) of TREND /
